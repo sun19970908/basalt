@@ -150,6 +150,22 @@ def preserve_kwargs(value) -> dict:
     return {"preserve_reasoning": value}
 
 
+CONTINUATION_BLOCKS = ("content", "reasoning_content")
+
+
+def parse_continue_final_message(value) -> bool | str | None:
+    """llama.cpp's continue_final_message: true means AUTO (continue the content unless only reasoning is there),
+    "content" and "reasoning_content" pick the block of the final assistant message the model continues;
+    false / null / absent means no continuation."""
+    if value is None or value is False:
+        return None
+    if value is True:
+        return True
+    if isinstance(value, str) and value in CONTINUATION_BLOCKS:
+        return value
+    raise ValueError('continue_final_message must be true, false, "content" or "reasoning_content"')
+
+
 def _has_image(content) -> bool:
     return isinstance(content, list) and any(isinstance(p, dict) and p.get("type") in IMAGE_PARTS + VIDEO_PARTS
                                              for p in content)
@@ -722,6 +738,14 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     if kwargs.get("enable_thinking") is False:
         kwargs = {"enable_thinking": False}
     kwargs.update(preserve_kwargs(template_kw.get("preserve_reasoning")))
+    # continue_final_message (llama.cpp / HF transformers): the generation continues the final assistant message
+    # instead of starting a new one.  llama.cpp reads it from the request body and HF transformers takes it as an
+    # apply_chat_template keyword, so both spellings are read and the body's wins.  Read after the thinking switches:
+    # thinking off replaces kwargs wholesale, which would drop a value gathered inside that block.
+    source = req if "continue_final_message" in req else (template_kw if "continue_final_message" in template_kw else {})
+    continuation = parse_continue_final_message(source.get("continue_final_message"))
+    if continuation is not None:
+        kwargs["continue_final_message"] = continuation
     return _late_system_to_user(messages), tools, kwargs
 
 

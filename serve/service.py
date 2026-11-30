@@ -16,7 +16,7 @@ from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
-from serve.frontend import ChatTemplate, Event, effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
+from serve.frontend import ChatTemplate, Event, _text_of, effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
 from serve.util import vram
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
@@ -48,6 +48,10 @@ def available_ram_mib() -> int | None:
     """MemAvailable, in MiB."""
     return meminfo_mib("MemAvailable")
 
+
+# the template's reasoning block, for continue_final_message's splice into the generation prompt
+THINK_START = "<think>"
+THINK_END = "</think>"
 
 # trailing effort turn (effort_end): sentences for the non-default efforts
 EFFORT_TEXT = {"low": "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the "
@@ -1140,6 +1144,11 @@ class Service:
         if kwargs.get("reasoning_effort") not in (None, ""):
             kwargs = dict(kwargs, reasoning_effort=self.dialect.effort_level(kwargs["reasoning_effort"]))
         kwargs = self.dialect.template_kwargs(kwargs)
+        continuation = kwargs.get("continue_final_message")
+        if continuation is not None:
+            return self.render_continuation(messages, tools,
+                                            {k: v for k, v in kwargs.items() if k != "continue_final_message"},
+                                            continuation)
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or not self.dialect.effort_turn or (not off and effort in (None, "", "xhigh", "high")):
@@ -1152,6 +1161,60 @@ class Service:
             return full
         tail = "" if off else self.dialect.effort_turn.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
+
+    def render_continuation(self, messages, tools, kwargs, continuation) -> str:
+        """llama.cpp's continue_final_message: the final assistant message leaves the template's messages, the history
+        is rendered, and the template's own generation prompt is appended with the chosen block prefilled, so the model
+        continues that message instead of starting a new one.
+
+        `content` continues the answer: the template's thinking opener is kept, the message's reasoning fills it and
+        the block is closed before the content.  `reasoning_content` leaves the block open, so the model continues
+        its thinking.  True (AUTO) continues the content, or the reasoning when the message has only that.
+
+        The effort turn is skipped: it assumes a user turn before the answer.  A message with calls cannot be
+        continued (llama.cpp's rule): the server has no call to resume, only its text."""
+        if not messages or messages[-1].get("role") != "assistant":
+            raise ValueError("continue_final_message requires the last message to be an assistant message")
+        final = messages[-1]
+        if final.get("tool_calls"):
+            raise ValueError("continue_final_message cannot continue an assistant message with tool_calls")
+        history = messages[:-1]
+        base = self.template.render(history, tools=tools, add_generation_prompt=False, **kwargs)
+        full = self.template.render(history, tools=tools, add_generation_prompt=True, **kwargs)
+        n = 0
+        while n < min(len(base), len(full)) and base[n] == full[n]:
+            n += 1
+        # only the full render's suffix past the shared history: the template's turn opener, nothing of the history
+        generation_prompt = full[n:]
+        content = _text_of(final.get("content"))
+        reasoning = final.get("reasoning_content") if isinstance(final.get("reasoning_content"), str) else ""
+        if continuation is True:
+            continuation = "reasoning_content" if reasoning and not content else "content"
+        open_at = generation_prompt.find(THINK_START)
+        if open_at < 0:
+            if continuation == "reasoning_content":
+                raise ValueError("continue_final_message reasoning_content needs a reasoning block in the template")
+            return base + generation_prompt + content
+        # The template's own opener/closer around the block: <|im_start|>assistant\n<think>\n ... \n</think>\n\n.
+        # A thinking-on generation prompt may leave the closer out, so the template's usual one stands in for it.
+        open_end = open_at + len(THINK_START)
+        if generation_prompt[open_end:open_end + 1] == "\n":
+            open_end += 1
+        close_at = generation_prompt.find(THINK_END, open_end)
+        if close_at >= 0:
+            close_start = close_at
+            if close_start > 0 and generation_prompt[close_start - 1] == "\n":
+                close_start -= 1
+            close_end = close_at + len(THINK_END)
+            while close_end < len(generation_prompt) and generation_prompt[close_end] in "\r\n":
+                close_end += 1
+            close_text = generation_prompt[close_start:close_end]
+        else:
+            close_text = "\n" + THINK_END + "\n\n"
+        continued = generation_prompt[:open_at] + generation_prompt[open_at:open_end] + reasoning
+        if continuation == "content":
+            continued += close_text + content
+        return base + continued
 
     def render_text(self, messages, tools, kwargs) -> tuple[str, list]:
         """The rendered prompt and the character spans in it where special-token text stays plain text: think tags

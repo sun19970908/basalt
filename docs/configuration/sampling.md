@@ -34,6 +34,12 @@ budget at the level it names (up to 2048 low, up to 8192 medium, else high; Deep
 `reasoning-effort` (unset: the template's default). For the token
 cap, `reasoning_budget_tokens` wins over `thinking_budget_tokens`, then `reasoning_budget`, then `thinking.budget_tokens`.
 
+`continue_final_message` (llama.cpp, also read inside `chat_template_kwargs`; the body's value wins) continues the final
+assistant message instead of starting a new one: the history is rendered without it and the template's generation prompt
+follows with the chosen block prefilled. `true` continues the content, or the reasoning when the message has only that;
+`"content"` closes the thinking block and continues the answer; `"reasoning_content"` leaves it open and continues the
+thinking. The last message must be an assistant message with no `tool_calls`, else a 400.
+
 ## Prompt progress
 
 A streamed Chat Completions request with `return_progress: true` (llama.cpp's field) gets `prompt_progress` on the chunks sent
