@@ -243,6 +243,13 @@ public:
     int64_t pp_total{};
     int64_t pp_from{};
     int64_t pp_next_check{};
+    /// Where this request resumed: the periodic checkpoints sit on the grid `pp_check_anchor + k * every`
+    /// (prompt_checkpoint_grid.hpp), so equal prompt chunks do not skip every other grid point.
+    int64_t pp_check_anchor{};
+    /// --prompt-cache-tail: the length of the tail checkpoint the chain holds (its id at that length; -1 = none).
+    /// Only one stays alive: a new tail replaces it, and a normal checkpoint landing on that length clears it.
+    int64_t tail_ckpt_len = -1;
+    bool pp_tail_saved{};
     int64_t pp_part_ckpt{};
     int64_t pp_reached{};
     Clock::time_point pp_t0{};

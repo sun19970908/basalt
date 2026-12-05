@@ -226,6 +226,7 @@ private:
     bool session_reset() override;
     void draft_begin() override;
     void prompt_parts_reset() override;
+    bool multi_card() const override { return runtime_.multi_gpu; }
 };
 
 }  // namespace basalt::models::qwen4exp::serve

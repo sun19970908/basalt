@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/prompt_split.cpp - request prompt_split operations.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/prompt_checkpoint_grid.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
 
@@ -244,7 +245,7 @@ bool QfnRequest::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
     runtime_.sp.on_stage_chunk = [&](int64_t done, std::string& ce) -> bool {
         main_done = done;
         if (!ck_on || done < ck_next) return true;
-        ck_next = done + runtime_.o.prompt_cache_every;
+        ck_next = basalt::core::next_periodic_checkpoint(runtime_.pp_check_anchor, done, runtime_.o.prompt_cache_every);
         ConvCheckpoint part;   // (its stream is synchronized)
         part.ids.assign(runtime_.cur.begin(), runtime_.cur.begin() + done);
         if (!checkpoint_save(part, *runtime_.rsp, runtime_.g)) {

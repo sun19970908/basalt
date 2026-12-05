@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/qfn_restore.cpp - what restoring a conversation does to Flash-Next's sessions.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
+#include "basalt/core/prompt_checkpoint_grid.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -231,7 +232,10 @@ void QfnRequest::draft_begin() {
 }
 
 void QfnRequest::prompt_parts_reset() {
-    runtime_.pp_next_check = resume + runtime_.o.prompt_cache_every;
+    // the periodic checkpoints sit on the grid `resume + k * every`, not `resume + every` from every chunk
+    // (prompt_checkpoint_grid.hpp), so equal prompt chunks a little shorter than the spacing keep every grid point
+    runtime_.pp_check_anchor = resume;
+    runtime_.pp_next_check = basalt::core::next_periodic_checkpoint(resume, resume, runtime_.o.prompt_cache_every);
     {
         std::lock_guard<std::mutex> lk(runtime_.part_mu);
         runtime_.part_at.clear();

@@ -130,8 +130,12 @@ protected:
     int64_t turn_at{};
     int64_t root_at{};
     int64_t media_at{};
-    /// Whether the read stops at `to` with a conversation checkpoint: the root, the end of the last picture, the turn.
-    bool part_checkpoint(int64_t to) const { return to == turn_at || to == root_at || to == media_at; }
+    /// The previous turn boundary when the last message is short (BASALT_CACHE_MESSAGE_BOUNDARY=1): an edit of that
+    /// message still finds a point close to the end (message_boundary.hpp).  -1: off.
+    int64_t message_at{-1};
+    /// Whether the read stops at `to` with a conversation checkpoint: the root, the end of the last picture, the
+    /// message boundary, the turn.
+    bool part_checkpoint(int64_t to) const { return to == turn_at || to == root_at || to == media_at || to == message_at; }
     int64_t at{};
     int64_t fold_p0{};
     /// A batch admission's short prompt part that its slot reads in the batch windows (BSlot::pend): its first position,
@@ -201,6 +205,9 @@ protected:
     virtual bool session_reset() { return true; }
     virtual void draft_begin() {}
     virtual void prompt_parts_reset() {}
+    /// Whether the model runs across more than one card.  The message-boundary checkpoint is single-card only (as
+    /// Strata's is: a layer split checkpoints on the chunk grid, its per-stage parts).
+    virtual bool multi_card() const { return false; }
 };
 
 }  // namespace basalt::program::serve

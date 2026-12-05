@@ -2,7 +2,10 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/protocol.hpp"
 #include "qfn_state.hpp"
+#include "basalt/core/prompt_checkpoint_grid.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+
+#include <algorithm>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -211,11 +214,29 @@ bool QfnRuntime::gpu_sync_ok() {
 
 // a checkpoint of the state after `cur[0, L)`, taken for `source`; false only when the copy itself failed.  `parts`: the stages'
 // states saved at L (a split's mid-prompt checkpoint); without, they are read now (everything is at L)
-bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bool defer, ConvCheckpoint::Source source) {
+bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bool defer, ConvCheckpoint::Source source,
+                               bool as_tail) {
     ckpt_why.clear();
     ckd_finish();
     if (o.prompt_cache <= 0 || L < 1) return true;
-    if (touch_check(L, source)) return true;
+    if (touch_check(L, source)) {
+        // a normal checkpoint landing on the tail's length takes it over (as Strata's checkpoint_at does)
+        if (!as_tail && L == tail_ckpt_len) tail_ckpt_len = -1;
+        return true;
+    }
+    // --prompt-cache-tail: one tail checkpoint stays alive - the previous request's goes first; a normal checkpoint
+    // landing on that length takes it over (ported from Strata's generate.cpp)
+    if (as_tail) {
+        const int64_t old_tail = tail_ckpt_len;
+        if (old_tail >= 0) {
+            checks.erase(std::remove_if(checks.begin(), checks.end(),
+                                        [&](const ConvCheckpoint& k) { return (int64_t) k.ids.size() == old_tail; }),
+                         checks.end());
+        }
+        tail_ckpt_len = L;
+    } else if (L == tail_ckpt_len) {
+        tail_ckpt_len = -1;
+    }
     ConvCheckpoint c;
     c.source = source;
     c.ids.assign(cur.begin(), cur.begin() + L);
@@ -529,6 +550,9 @@ int QfnRuntime::init_conversations() {
     pp_total = 0;
     pp_from = 0;
     pp_next_check = 0;
+    pp_check_anchor = 0;
+    tail_ckpt_len = -1;
+    pp_tail_saved = false;
     // the end of the part being read when the part loop saves a checkpoint there (else -1): the periodic
     // checkpoint skips that cell, the loop's copy runs beside what follows
     pp_part_ckpt = -1;
@@ -564,9 +588,15 @@ int QfnRuntime::init_conversations() {
         basalt::core::progress_at("reading the prompt (batched), done up to token", done);
         basalt::core::progress_beat();
         std::fflush(stdout);
-        if (o.prompt_cache_every > 0 && done >= pp_next_check) {
+        const bool periodic_checkpoint = o.prompt_cache_every > 0 && done >= pp_next_check;
+        // --prompt-cache-tail: keep the prefill's chunk geometry; one extra near-tail checkpoint can serve a branch
+        // whose shared prefix ends before the final cached state (ported from Strata's generate.cpp)
+        const bool tail_checkpoint = o.prompt_cache_tail && o.prompt_cache > 0 && o.prompt_cache_every > 0 &&
+            !multi_gpu && !pp_tail_saved && pp_total - done > std::max<int64_t>(1, o.short_read) &&
+            pp_total - done <= T;   // this chunk's real size (--prefill auto chunks differ from o.prefill_chunk)
+        if (periodic_checkpoint || tail_checkpoint) {
             if (done == pp_part_ckpt && !multi_gpu) {
-                pp_next_check = done + o.prompt_cache_every;
+                if (periodic_checkpoint) pp_next_check = basalt::core::next_periodic_checkpoint(pp_check_anchor, done, o.prompt_cache_every);
                 return true;
             }
             bool saved = false;
@@ -582,10 +612,12 @@ int QfnRuntime::init_conversations() {
                 for (const ConvCheckpoint& k : parts) complete = complete && !k.state_a.empty();
                 saved = !complete || checkpoint_at(done, &parts);   // an incomplete set: no checkpoint here
             } else {
-                saved = checkpoint_at(done);
+                saved = checkpoint_at(done, nullptr, false, ConvCheckpoint::kPeriodic,
+                                      tail_checkpoint && !periodic_checkpoint);
             }
             if (!saved) { e = "saving a conversation checkpoint failed" + ckpt_why; return false; }
-            pp_next_check = done + o.prompt_cache_every;
+            if (periodic_checkpoint) pp_next_check = basalt::core::next_periodic_checkpoint(pp_check_anchor, done, o.prompt_cache_every);
+            if (tail_checkpoint) pp_tail_saved = true;
         }
         return true;
     };
@@ -597,7 +629,7 @@ int QfnRuntime::init_conversations() {
             basalt::core::SessionState& stage_ss = i == 0 ? ss : stages[i - 1]->ss;
             stage_sp.on_stage_chunk = [&, i](int64_t done, std::string& e) -> bool {
                 if (o.prompt_cache <= 0 || o.prompt_cache_every <= 0 || done < part_next[i]) return true;
-                part_next[i] = done + o.prompt_cache_every;
+                part_next[i] = basalt::core::next_periodic_checkpoint(pp_check_anchor, done, o.prompt_cache_every);
                 ConvCheckpoint part;   // this stage's state at `done` (its stream is synchronized)
                 part.ids.assign(cur.begin(), cur.begin() + done);
                 if (!checkpoint_save(part, stage_ss, g)) { e = "saving a checkpoint part failed"; return false; }
