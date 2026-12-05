@@ -7,6 +7,7 @@
 namespace basalt::models::qwen4exp {
 
 struct Options : CommonOptions {
+    Options() { prompt_cache_every = 16384; }   ///< Flash-Next's checkpoint grid default
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
@@ -82,7 +83,14 @@ struct Options : CommonOptions {
     int spec_corrupt = 0;         // --spec-corrupt N > 0 replaces every Nth draft with a wrong token
     /// Names the model's draft layer when it has one (the file); empty means no drafter.
     std::string mtp;
+    std::string dflash2;          ///< the pack whose `dflash2` section is the drafter (set instead of `mtp`)
+    std::string drafter;          ///< --drafter: mtp or dflash2 (empty: the block drafter when the pack has one and runs on one card)
+    std::string dflash2_weights = "nvfp4";   ///< --dflash2-weights (A/B): bf16 or nvfp4, the block drafter's projections
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
+    /// The finite draft window with the prompt split's 64-cell slack; zero when there is no finite window.
+    int64_t prompt_split_finite_draft_rows() const {
+        return !mtp.empty() && mtp_window > 0 ? mtp_window + 64 : 0;
+    }
     /// The share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the pinned arena while the
     /// CPU computes the rest (host-planned verify windows).  Set from the startup link probe.
     double pcie_frac = -1.0;
@@ -105,10 +113,6 @@ struct Options : CommonOptions {
     /// The most experts one adaptive round swaps into the main card's tier; a saturated pipeline (see `kSatBoost`) may
     /// swap `kSatBoost` times as many.
     int adapt_swaps = 96;
-    /// --serve: a text part of the prompt of at most N tokens (a chat message, the assistant header, a short tool
-    /// result) goes through the verify windows, S tokens at a time, instead of the batched prompt path (0 = always
-    /// the batched path)
-    int64_t short_read = 64;
     /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
     int mtp_max_t = 0;
     /// A control vector on the residual stream (basalt/kernels/cvec.hpp), with llama.cpp's flags: the
@@ -118,8 +122,6 @@ struct Options : CommonOptions {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
-    /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
-    int64_t prompt_cache_every = 16384;
 };
 
 }  // namespace basalt::models::qwen4exp

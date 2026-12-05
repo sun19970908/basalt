@@ -45,6 +45,9 @@ protected:
     bool req_bias_present{};
     int64_t req_gprompt{};
     int64_t req_reply{};   ///< reply=N: the first N ids are the prompt, the rest the reply being written (no turn begins there)
+    /// The tokens of the reply that come before this run (past reply=N): a seeded draw counts on from them, so a reply
+    /// that continues in a new run (a batch slot, the solo path again) draws what it would have drawn without the move.
+    int64_t reply_drawn() const { return req_reply > 0 && req_reply < n ? n - req_reply : 0; }
     std::string req_grammar_text{};   // grammar=<compact ASCII JSON, spaces as \u0020>: the request's grammar (--grammar on)
     int req_cvec{};
     float req_relax{};
@@ -133,6 +136,11 @@ protected:
     /// The previous turn boundary when the last message is short (BASALT_CACHE_MESSAGE_BOUNDARY=1): an edit of that
     /// message still finds a point close to the end (message_boundary.hpp).  -1: off.
     int64_t message_at{-1};
+    /// --prompt-cache-every: this request's grid is anchored where it resumed; --prompt-cache-tail: its one
+    /// near-tail checkpoint has been taken.
+    int64_t pp_check_anchor{};
+    int64_t pp_next_check{};
+    bool pp_tail_saved{};
     /// Whether the read stops at `to` with a conversation checkpoint: the root, the end of the last picture, the
     /// message boundary, the turn.
     bool part_checkpoint(int64_t to) const { return to == turn_at || to == root_at || to == media_at || to == message_at; }
@@ -207,7 +215,7 @@ protected:
     virtual void prompt_parts_reset() {}
     /// Whether the model runs across more than one card.  The message-boundary checkpoint is single-card only (as
     /// Strata's is: a layer split checkpoints on the chunk grid, its per-stage parts).
-    virtual bool multi_card() const { return false; }
+    virtual bool multi_card() const { return runtime_.o.gpus.cards.size() > 1; }
 };
 
 }  // namespace basalt::program::serve

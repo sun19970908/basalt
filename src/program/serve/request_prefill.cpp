@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdlib>
 
+#include "basalt/core/prompt_checkpoint_grid.hpp"
 #include "basalt/program/message_boundary.hpp"
 
 namespace basalt::program::serve {
@@ -43,7 +44,13 @@ Flow Request::read_prompt() {
     req_sp.counter = 0;
     if (const Flow flow = set_sampling(); flow != Flow::proceed) return flow;
     cancelled = false;
-    runtime_.pp_tail_saved = false;   // --prompt-cache-tail: one near-tail checkpoint per request
+    pp_tail_saved = false;   // --prompt-cache-tail: one near-tail checkpoint per request
+    // --prompt-cache-every: the grid is anchored where this request resumed (Strata's pp_check_anchor), so its
+    // periodic checkpoints are the ones a later request of this conversation can actually use
+    pp_check_anchor = resume;
+    pp_next_check = runtime_.o.prompt_cache_every > 0
+                        ? basalt::core::next_periodic_checkpoint(resume, resume, runtime_.o.prompt_cache_every)
+                        : (int64_t) 1 << 62;
     // The prompt is read in two parts when it has a turn boundary past `resume`: up to the last <|im_start|>
     // (the conversation so far), a checkpoint there, then the new turn's header.  The next request of the same
     // chat renders the same history - but not always the same header or the thinking of this reply - so that
@@ -55,7 +62,7 @@ Flow Request::read_prompt() {
     if (runtime_.o.prompt_cache > 0 && runtime_.o.turn_token >= 0)
         for (int64_t i = turn_end - 1; i > resume; --i)
             if (ids[(size_t) i] == runtime_.o.turn_token) { turn_at = i; break; }
-    if (runtime_.o.prompt_cache > 0 && turn_checkpoint_at_last_token() && turn_end - 1 > resume) turn_at = turn_end - 1;
+    if (runtime_.o.prompt_cache > 0 && turn_checkpoint_at_last_token() && turn_at < 0 && turn_end - 1 > resume) turn_at = turn_end - 1;
     // (opt-in) a short turn of --tail-role-token's role right before the new assistant turn (the server's
     // trailing reasoning-effort turn) stays out of the checkpoint, so the next request - another effort, or the
     // next turn of the chat - finds the conversation without it
@@ -83,7 +90,8 @@ Flow Request::read_prompt() {
     // for a system prompt of --prompt-cache-root tokens or more: a small one is cheaper to read again than the
     // extra part costs.
     root_at = runtime_.o.prompt_cache > 0 && (read_from == 0 || resumed_from0)
-                  ? root_boundary(ids, turn_at, runtime_.o.turn_token, runtime_.o.reply_role_token, runtime_.o.prompt_cache_root)
+                  ? root_boundary(ids, turn_at, runtime_.o.turn_token, runtime_.o.reply_role_token, runtime_.o.prompt_cache_root,
+                                  runtime_.o.system_role_token)
                   : -1;
     // A prompt with pictures also stops right after the last picture's rows before the new turn: another question
     // about the same pictures (a new chat, or the turn asked again) then finds them read, in a checkpoint that
