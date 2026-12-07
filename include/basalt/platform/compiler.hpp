@@ -128,14 +128,15 @@ inline void load_fence() {
 #endif
 }
 
-/// A read prefetch of the line at `p` into every cache level (`to_l1`) or into L2 and beyond.
+/// A read prefetch of the line at `p` into every cache level (`to_l1`) or into L2 and beyond.  Not `near`: <windows.h>
+/// defines that as an empty macro, and `bool near` would then reach the compiler as `bool`.
 inline void prefetch(const void* p, bool to_l1 = true) {
 #if defined(BASALT_ARCH_X86)
     if (to_l1) _mm_prefetch((const char*) p, _MM_HINT_T0);   // the hint is a compile-time constant on MSVC
     else _mm_prefetch((const char*) p, _MM_HINT_T1);
 #elif defined(_MSC_VER)
     if (to_l1) __prefetch2(p, 0);   // PLDL1KEEP; the operation is a compile-time constant on MSVC
-    else __prefetch2(p, 2);        // PLDL2KEEP
+    else __prefetch2(p, 2);         // PLDL2KEEP
 #else
     if (to_l1) __builtin_prefetch(p, 0, 3);
     else __builtin_prefetch(p, 0, 2);

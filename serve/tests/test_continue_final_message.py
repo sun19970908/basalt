@@ -110,7 +110,7 @@ class ContinueFinalMessage(unittest.TestCase):
         # a literal <think> in the client's final message is escaped, as everywhere else, and comes back as text
         body = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "say <think> out loud"}]
         msgs, tools, kwargs = openai_to_messages({"messages": body, "continue_final_message": "content"})
-        prompt, plain = self.svc.render_text(msgs, tools, kwargs)
+        prompt, plain, _ = self.svc.render_text(msgs, tools, kwargs)
         self.assertIn("say <think> out loud", prompt)
         self.assertTrue(plain)                        # the span to encode as plain text, not as a control token
 
