@@ -1,7 +1,6 @@
 // src/models/qwen4exp/serve/prompt_split.cpp - request prompt_split operations.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
-#include "basalt/core/prompt_checkpoint_grid.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_read.hpp"
 
