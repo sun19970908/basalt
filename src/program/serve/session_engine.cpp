@@ -1599,10 +1599,23 @@ Flow SessionRequest::read_to(int64_t to) {
             // ends at the next multiple of the chunk), also with no slot decoding: a shorter request that arrives meanwhile
             // may still have it give way (BYIELD)
             const auto idle = [&] { return !rt_.bs[(size_t) rt_.active_slot()].active; };
-            const PromptGridSlice gs = plan_prompt_grid(
+            PromptGridSlice gs = plan_prompt_grid(
                 at, text_end, (rt_.batch_on() || runtime_.admit_slot > 0) && idle(), rt_.batch_running(),
                 rt_.session().prefill_window_rows(), rt_.session().prefill_alone_rows(),
                 rt_.session().prefill_beside_rows());
+            // --prompt-cache-every: a plain solo read has no canonical chunk of its own, so cut it at the next grid
+            // point and checkpoint there.  A gridded (batch) read keeps its canonical windows; the checkpoint is
+            // taken at the first window end at or past the grid point instead, so batching is left alone.
+            const int64_t every = runtime_.o.prompt_cache_every;
+            const int64_t next_check = every > 0
+                ? read_from + ((at - read_from) / every + 1) * every
+                : (std::numeric_limits<int64_t>::max)();
+            if (gs.grid == 0 && gs.end > next_check) {
+                gs.end = next_check;
+                gs.beside = false;
+                gs.between = false;
+                gs.next_n = 0;
+            }
             const int grid = gs.grid;
             const int64_t end = gs.end;
             basalt::model::PrefillRequest pr;
@@ -1658,6 +1671,14 @@ Flow SessionRequest::read_to(int64_t to) {
             if (!runtime_.halted()) {
                 at = end;
                 resumed_chunk = 0;
+                // --prompt-cache-every: the chunk ended at a grid point; keep the running state there.  The final
+                // part's checkpoint (root/turn) is taken below, so this only runs before `to`.
+                if (r.ok() && every > 0 && at < to && at >= next_check) {
+                    if (!rt_.checkpoint_at(at, ConvCheckpoint::kPeriodic, ids)) {
+                        std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
+                        return Flow::error;
+                    }
+                }
                 // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
                 if (r.ok() && grid > 0 && at < text_end && yield_admission()) return Flow::quit;
                 if (r.ok() && at < text_end && !beside) {
