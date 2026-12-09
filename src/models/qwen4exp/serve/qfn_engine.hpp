@@ -260,6 +260,7 @@ private:
     // handed to the sampler).
     static constexpr int kPenaltyWindowCap = basalt::program::serve::Runtime::kPenaltyWindowCap;
     int32_t* d_hist{};
+    int32_t* hist_pin{};
     std::vector<int32_t> hist_stage{};
     int hist_dev{};
     basalt::core::Verifier ver{};
