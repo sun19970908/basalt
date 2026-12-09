@@ -87,6 +87,8 @@ void QfnEngine::warm_dflash2_commit() {
         df_early_off = true;   // the warm failed: leave the taps hook unset, so commits take the post-window
         basalt::log::warn("basalt serve", "the block drafter's commit warm skipped: %s", e.c_str());
     }
+    std::string ge;
+    (void) dflash2.warm_draft_graph(0, ge);
 }
 
 // the batch windows run again: the verifier on the stage's own session, the PLE window the solo commits advanced back in the slot

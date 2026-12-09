@@ -132,6 +132,8 @@ public:
     const float* batch_q_p_dev(int i) const { return q_p_ + (size_t) i * (size_t) drafts() * (size_t) c_.top_k; }
     /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
     int take(cudaStream_t s, int32_t* ids, float* conf, int max_n);
+    /// Pre-captures and uploads session `sess`'s solo draft CUDA graph on an idle device (safe no-op if unavailable).
+    bool warm_draft_graph(int sess, std::string& err);
     /// Blocks for `count` sessions (count <= kBatchSlots), in passes of pass_slots() sessions: session sess[i]'s block
     /// from anchor[i] at pos[i] takes rows [i * block, +block) of its pass's projections, its own rings in the attention.
     /// Every pass's drafts land in their own part of pinned memory, read by `take_batch` once `s` has run: the host
@@ -169,6 +171,12 @@ private:
     /// One pass of draft_batch: its sessions are slots out0 .. out0 + count - 1 of the call.
     bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
                     std::string& err, const kernels::CandidateDraw* draws = nullptr);
+    void clear_draft_graphs();
+    bool ensure_mask_rows(cudaStream_t s, std::string& err);
+    void record_draft_body(int sess, const int32_t* pos3, const int32_t* pos_dev, const int32_t* min_pos_dev,
+                           const kernels::CandidateDraw* draw_dev, int64_t pos_host, int64_t min_pos_host,
+                           const kernels::CandidateDraw& draw_host, bool pdl_on, cudaStream_t s);
+    bool capture_draft_graph(int sess, std::string& err);
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
@@ -187,6 +195,8 @@ private:
     std::vector<Layer> L_;
     std::vector<std::vector<Ring>> rings_;   // [session][layer]
     std::vector<int64_t> from_;              // [session] the lowest position its rings hold of its conversation
+    std::vector<cudaGraphExec_t> draft_gexec_;   // [session] captured solo draft graph (uploaded on own_)
+    bool draft_graph_off_ = false;
     const NativeHead* head_ = nullptr;
     // scratch: a lane's taps and commit buffers, lane 0's also the draft's
     struct Lane {
