@@ -319,6 +319,7 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
     const bool flushed = ver.commit_flush(ce);
     if (solo_hook_ != nullptr) (*solo_hook_)();
     if (!flushed) return {Status::Error, ce};
+    rank_ahead();   // hide next round's adaptive swap ranking while the GPU executes the draft graph
     solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
     Host::mark(Host::kDraftWait);
     if (draw_ptr != nullptr) {
@@ -369,6 +370,7 @@ Result QfnEngine::solo_draft_dmtp(int32_t anchor, int64_t pos) {
             state->ple.table->prefetch_rows(rows);
         }
     }
+    rank_ahead();   // hide next round's adaptive swap ranking while the GPU executes the draft graph
     solo_n_ = dmtp.take(s, solo_draft_, solo_conf_, 1 + dmtp.drafts());
     return {};
 }
