@@ -79,11 +79,14 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         const void* gx = f.gu_act == basalt::kernels::cpu::kNativeActF32 ? (const void*) v_.mixed_ : (const void*) v_.nat_xq_;
         DmPlan* P = v_.dm_->plan;
         // the next GDN layer's commit (and later ones while this layer waits for the CPU), and the next layer's
-        // projection weights into L2 while this layer's combine waits
-        const bool lz_next = lazy && l + 1 < v_.le_ && (lazy_layer(l + 1) || is_qsa_layer(g, l + 1));
+        // projection weights into L2 while this layer's combine waits.  On cards with fewer than 64 SMs (e.g. 36-SM
+        // RTX 5060 Ti), kLazyPfBlocks (32) plus the cseen loop occupy nearly every SM beside dec_moe_glue and the
+        // shared expert, starving them; keep only the required next-layer commit there (no cseen spin or L2 read-ahead).
+        const bool lz_pf_ok = v_.fin_blocks_ >= 64 && v_.dm_->tags;
+        const bool lz_next = lazy && l + 1 < v_.le_ && (lazy_layer(l + 1) || (lz_pf_ok && is_qsa_layer(g, l + 1)));
         if (lz_next) {
             GdnLazyPf pf;
-            {
+            if (lz_pf_ok) {
                 const LayerView nv(wt, l + 1);
                 const char* names_gdn[] = {"attn_qkv.weight", "attn_gate.weight", "ssm_out.weight"};
                 const char* names_qsa[] = {"attn_q.weight", "attn_k.weight", "attn_v.weight", "indexer.q_proj.weight",
@@ -121,7 +124,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             cudaStreamWaitEvent(v_.lz_s_, v_.lz_fork_, 0);
             gdn_commit_lazy(lazy_args, v_.commit_ctl_,
                             lazy_layer(l + 1) ? (int) (gdn_idx[(size_t) (l + 1)] - gdn_first) : 0,
-                            v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, v_.fin_blocks_, &pf);
+                            lz_pf_ok ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, v_.fin_blocks_, lz_pf_ok ? &pf : nullptr);
             cudaEventRecord(v_.lz_join_, v_.lz_s_);
             lz_open = true;
         }
