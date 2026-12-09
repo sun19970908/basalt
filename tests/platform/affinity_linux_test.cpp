@@ -176,6 +176,19 @@ static bool topology_core_classes() {
         std::printf("core classes: one class (%zu cores, capacity %ld..%ld)\n", caps.size(), lo, hi);
         return true;
     }
+    if ((long long) hi * 10 <= (long long) lo * 11) {
+        // x86 kernels (Linux 6.17+) may publish uniform cpu_capacity=1024 while naming hybrid classes via PMU lists.
+        if (topology.p_cores <= 0 || topology.e_cores <= 0 ||
+            (size_t) topology.e_cores + (size_t) topology.p_cores != caps.size()) {
+            std::fprintf(stderr,
+                         "affinity test: hybrid PMU classes counted %d fast / %d slow, expected sum %zu\n",
+                         topology.p_cores, topology.e_cores, caps.size());
+            return false;
+        }
+        std::printf("core classes: %d fast / %d slow (from hybrid PMU; uniform cpu_capacity %ld..%ld)\n",
+                    topology.p_cores, topology.e_cores, lo, hi);
+        return true;
+    }
     if ((size_t) topology.p_cores != fast || (size_t) topology.e_cores + (size_t) topology.p_cores != caps.size()) {
         std::fprintf(stderr,
                      "affinity test: %zu cores above the capacity midpoint %ld (%ld..%ld) but the topology counted %d "

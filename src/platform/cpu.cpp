@@ -361,19 +361,26 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
     // a hybrid Intel processor read as one class of cores. Its classes are the CPU lists of the kernel's two hybrid
     // PMUs instead (Linux 5.13 and later): cpu_core names the performance cores' CPUs, cpu_atom the efficient ones.
     // They stand in as two capacities for the rule below. A CPU in neither list keeps none and counts as efficient.
-    if (max_cap == 0) {
+    const bool cap_gap_sysfs = max_cap > 0 && (long long) max_cap * 10 > (long long) min_cap * 11;
+    if (!cap_gap_sysfs) {
         std::vector<char> in_core, in_atom;
         if (read_cpu_list("/sys/devices/cpu_core/cpus", in_core) && read_cpu_list("/sys/devices/cpu_atom/cpus", in_atom)) {
             const auto has = [](const std::vector<char>& mark, int cpu) {
                 return cpu >= 0 && (size_t) cpu < mark.size() && mark[(size_t) cpu] != 0;
             };
+            long pmu_max = 0, pmu_min = 1000000;
             for (auto& cl : all_cpus) {
                 if (has(in_core, cl.cpu)) cl.cap = 1024;
                 else if (has(in_atom, cl.cpu)) cl.cap = 512;
+                else cl.cap = 0;
                 if (cl.cap > 0) {
-                    max_cap = (std::max)(max_cap, cl.cap);
-                    min_cap = (std::min)(min_cap, cl.cap);
+                    pmu_max = (std::max)(pmu_max, cl.cap);
+                    pmu_min = (std::min)(pmu_min, cl.cap);
                 }
+            }
+            if (pmu_max > 0) {
+                max_cap = pmu_max;
+                min_cap = pmu_min;
             }
         }
     }
