@@ -1598,6 +1598,16 @@ class PleFloat:
 
 def _ple_float_job(args):
     path, off, dt, rows, dim, quant = args
+    if quant == "bf16":
+        if dt == "BF16":
+            u = np.fromfile(path, dtype="<u2", count=rows * dim, offset=off)
+            if ((u & 0x7F80) == 0x7F80).any():
+                raise S.ConvertError("the n-gram table holds a non-finite value")
+            return u.tobytes()
+        x = np.fromfile(path, dtype="<f4", count=rows * dim, offset=off)
+        if not np.isfinite(x).all():
+            raise S.ConvertError("the n-gram table holds a non-finite value")
+        return S.ggufq.quantize(x, S.ggufq.GGMLQuantizationType.BF16).tobytes()
     if dt == "BF16":
         x = S._bf16_to_f32(np.fromfile(path, dtype="<u2", count=rows * dim, offset=off))
     else:
