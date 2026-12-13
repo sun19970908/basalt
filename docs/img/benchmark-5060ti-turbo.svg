@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 430" width="920" height="430" role="img" aria-label="Qwen4-35B-A3B NVFP4 Decode Benchmark on RTX 5060 Ti 16GB vs Upstream Basalt">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="barTurbo" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="barPeak" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#6ee7b7"/>
+    </linearGradient>
+    <linearGradient id="bar5070" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#60a5fa"/>
+    </linearGradient>
+    <linearGradient id="barStock1" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#64748b"/>
+      <stop offset="100%" stop-color="#94a3b8"/>
+    </linearGradient>
+    <linearGradient id="barMedian" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="920" height="430" rx="14" fill="url(#bg)" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="42" fill="#f8fafc" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="21" font-weight="700">
+    Qwen4-35B-A3B (NVFP4) — Official Weighted Decode Speed (tok/s)
+  </text>
+  <text x="32" y="65" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="13">
+    basalt-bench (conv + struct + prose, token-weighted) · Higher is better · 100% Bit-Exact Lossless (struct = 7230 tokens)
+  </text>
+
+  <!-- Gridlines -->
+  <g stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4">
+    <line x1="270" y1="92" x2="270" y2="346"/>
+    <line x1="395" y1="92" x2="395" y2="346"/>
+    <line x1="520" y1="92" x2="520" y2="346"/>
+    <line x1="645" y1="92" x2="645" y2="346"/>
+    <line x1="770" y1="92" x2="770" y2="346"/>
+  </g>
+  <g fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" text-anchor="middle">
+    <text x="270" y="366">0</text>
+    <text x="395" y="366">100</text>
+    <text x="520" y="366">200</text>
+    <text x="645" y="366">300</text>
+    <text x="770" y="366">400 tok/s</text>
+  </g>
+
+  <!-- Row 1: basalt-5060ti-turbo Peak -->
+  <text x="32" y="118" fill="#6ee7b7" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="13.5" font-weight="700">basalt-5060ti-turbo (Peak)</text>
+  <text x="32" y="135" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11">RTX 5060 Ti 16GB · DDR4 · BF16 PLE</text>
+  <rect x="270" y="102" width="464.9" height="32" rx="6" fill="url(#barPeak)"/>
+  <text x="745" y="123" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14" font-weight="700">371.9 tok/s</text>
+  <text x="745" y="138" fill="#34d399" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="10.5">+29.3% vs median 5060 Ti</text>
+
+  <!-- Row 2: basalt-5060ti-turbo Mean (-r 3) -->
+  <text x="32" y="176" fill="#34d399" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="13.5" font-weight="700">basalt-5060ti-turbo (-r 3 Avg)</text>
+  <text x="32" y="193" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11">RTX 5060 Ti 16GB · struct 480.9 tok/s</text>
+  <rect x="270" y="160" width="455.1" height="32" rx="6" fill="url(#barTurbo)"/>
+  <text x="735" y="181" fill="#34d399" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14" font-weight="700">364.1 tok/s</text>
+  <text x="735" y="196" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="10.5">+45.9 tok/s vs #1 stock 5060 Ti</text>
+
+  <!-- Row 3: Upstream RTX 5070 -->
+  <text x="32" y="234" fill="#93c5fd" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="13.5" font-weight="600">Upstream Basalt — RTX 5070</text>
+  <text x="32" y="251" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11">v0.7.2 · 12GB 250W · #0af10d</text>
+  <rect x="270" y="218" width="443.8" height="32" rx="6" fill="url(#bar5070)"/>
+  <text x="724" y="239" fill="#93c5fd" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14" font-weight="700">355.0 tok/s</text>
+
+  <!-- Row 4: Upstream #1 RTX 5060 Ti -->
+  <text x="32" y="292" fill="#cbd5e1" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="13.5" font-weight="600">Upstream #1 — RTX 5060 Ti</text>
+  <text x="32" y="309" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11">16GB · R9 5900X · +120/+500 OC · #53c286</text>
+  <rect x="270" y="276" width="397.8" height="32" rx="6" fill="url(#barStock1)"/>
+  <text x="678" y="297" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14" font-weight="700">318.2 tok/s</text>
+
+  <!-- Row 5: Upstream Median RTX 5060 Ti -->
+  <text x="32" y="346" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="13">Upstream Median — RTX 5060 Ti</text>
+  <rect x="270" y="328" width="359.6" height="24" rx="5" fill="url(#barMedian)"/>
+  <text x="640" y="345" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" font-weight="600">287.7 tok/s</text>
+
+  <!-- Footer Note -->
+  <rect x="32" y="384" width="856" height="30" rx="6" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <text x="46" y="403" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11.5">
+    Test rig: RTX 5060 Ti 16GB (198W, +150/+2000 MHz) · i5-12600KF · 96 GiB DDR4 · PCIe 5.0 x8 · Ubuntu · ~98.5% sustained GDDR7 bandwidth roof at 481 tok/s struct
+  </text>
+</svg>
