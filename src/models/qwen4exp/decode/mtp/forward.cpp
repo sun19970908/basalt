@@ -358,7 +358,12 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             return true;
         if (head_->i8() != nullptr) {   // the int8 rows (W8A8, the activations rounded once): the subset's read in place
             w8a8_quantize(sample_, xq_, (int) N, T, cs);
-            if (sub)
+            if (head_->i8_planed()) {
+                if (sub)
+                    w8a8_vhead_rows(head_->i8(), (int) N, (int) n_vocab_, dvocab_, (int) nv, xq_, T, head_logits_, cs);
+                else
+                    w8a8_vhead(head_->i8(), nullptr, (int) N, (int) n_vocab_, xq_, T, nullptr, nullptr, head_logits_, cs);
+            } else if (sub)
                 w8a8_head_rows(head_->i8(), (int) N, (int) n_vocab_, dvocab_, (int) nv, xq_, T, head_logits_, cs);
             else
                 w8a8_head(head_->i8(), (int) N, (int) n_vocab_, xq_, T, head_logits_, cs);

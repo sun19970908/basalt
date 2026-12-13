@@ -162,12 +162,19 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
             hd[0] = gi; hd[1] = e0; hd[2] = n;
             bar_arrive(full + s);
         }
-        // the weights: 9 16-byte pieces a row, piece id = lane + 32 k over (row, piece)
+        // the weights: 16-byte pieces over (row, piece); flat contiguous 512B bursts when Down KC==1
         constexpr int WP = C::RS / 16, WN = C::ROWS * WP;
+        if constexpr (!GU && C::KC == 1) {
+            const uint8_t* wbase = blob + L.down_off + (size_t) rblk * C::ROWS * C::ROWB;
 #pragma unroll 4
-        for (int id = lane + 32 * pw; id < WN; id += 32 * C::PW) {
-            const int r = id / WP, pc = id - r * WP;
-            cp_async16(W + r * C::RS + 16 * pc, rowbase(r) + q * C::RS + 16 * pc);
+            for (int id = lane + 32 * pw; id < WN; id += 32 * C::PW)
+                cp_async16(W + id * 16, wbase + (size_t) id * 16);
+        } else {
+#pragma unroll 4
+            for (int id = lane + 32 * pw; id < WN; id += 32 * C::PW) {
+                const int r = id / WP, pc = id - r * WP;
+                cp_async16(W + r * C::RS + 16 * pc, rowbase(r) + q * C::RS + 16 * pc);
+            }
         }
         if (q == 0) before_act(gi);
         // the activations: 32 16-byte pieces an entry (64 FP32: piece p of group p / 4 at its 16 p % 4 bytes)
@@ -274,7 +281,7 @@ __device__ __forceinline__ void init_bars(uint64_t* full, uint64_t* empty) {
 /// f16 at xh_pos (expert_rows) or, C::F32, the FP32 rows. A grid of at most the
 /// call's work items (tiles x 2 n_ff / ROWS); each block walks the items blockIdx.x + i gridDim.x.
 template<int K, class C>
-__global__ void __launch_bounds__(C::NT, 1) gate_up_tma(Plan P, NativeExpertLayout L, const void* __restrict__ X,
+__global__ void __launch_bounds__(C::NT, C::SMEM <= 49152 ? 2 : 1) gate_up_tma(Plan P, NativeExpertLayout L, const void* __restrict__ X,
                                                         uint16_t* __restrict__ H) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
@@ -302,7 +309,7 @@ __global__ void __launch_bounds__(C::NT, 1) gate_up_tma(Plan P, NativeExpertLayo
 /// Down on the pipeline: writes rows dst[e] [n_embd] (fp32) of the entries as down_kernel (no finish). A programmatic
 /// dependent of gate/up: the plan and the first item's weights before its wait.
 template<int K, class C>
-__global__ void __launch_bounds__(C::NT, 1) down_tma(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
+__global__ void __launch_bounds__(C::NT, C::SMEM <= 49152 ? 2 : 1) down_tma(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
                                                      float* __restrict__ out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];

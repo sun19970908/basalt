@@ -318,7 +318,7 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
     __syncthreads();
     int i = (int) s_c[0], in = (int) s_c[1];
     __syncthreads();
-    CommitPre<kVerifySegMaxT> cur, nxt;
+    CommitPre<kDecMaxT> cur, nxt;
     bool cur_state = i < total && i % per_layer < per_state && !in_place_item(a, i, per_layer);
     if (cur_state) commit_pre_load(a, per_layer, n, i, cur);
     int unpub = 0;
@@ -387,7 +387,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_dyn_kernel(GdnCommi
     const uint32_t e = ctl->w[kCtlWords * 8];
     const int set = (int) (e & 1u);
     if (blockIdx.x == 0 && threadIdx.x == 0 && threadIdx.y == 0) st_release(ctl_word(ctl, set, 3), e);
-    commit_drain(a, min(*a.n_keep, kVerifySegMaxT), conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
+    commit_drain(a, min(*a.n_keep, kDecMaxT), conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
 }
 
 // The first node of a window: when the newest epoch has not been finished by a finisher yet, claims what the commit
@@ -405,7 +405,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_finish_kernel(GdnCommitLay
     if (e == s_f) return;
     const int set = (int) (e & 1u);
     spin_until_eq(ctl_word(ctl, set, 2), e, abort, 1);
-    const int n = min(__ldcg(a.n_keep), kVerifySegMaxT);
+    const int n = min(__ldcg(a.n_keep), kDecMaxT);
     commit_drain(a, n, conv_blocks, ctl_word(ctl, set, 0), ctl_word(ctl, set, 1));
     const int total = commit_total(a, conv_blocks);
     spin_until_eq(ctl_word(ctl, set, 1), (uint32_t) total, abort, 2);
@@ -431,7 +431,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
     uint32_t* const claim = ctl->w + (size_t) kCtlWords * 10;
     __shared__ int s_i;
     const bool lead = threadIdx.x == 0 && threadIdx.y == 0;
-    const int n = min(__ldcg(a.n_keep), kVerifySegMaxT);
+    const int n = min(__ldcg(a.n_keep), kDecMaxT);
     for (;;) {
         if (lead) {
             const int c = (int) min(__ldcg(claim), (uint32_t) total);
@@ -445,7 +445,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
         if (in_place_item(a, i, per_layer)) continue;   // its window wrote it
         const int l = i / per_layer, j = i - l * per_layer;
         if (j < per_state) {
-            CommitPre<kVerifySegMaxT> p;
+            CommitPre<kDecMaxT> p;
             commit_pre_load(a, per_layer, n, i, p);
             commit_pre_run(a, per_layer, n, i, p);
         } else {
@@ -509,7 +509,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
 // the same over a segmented window: blockIdx.y = the window row whose segment it commits (only a segment's first row)
 __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommitSeg s, int conv_blocks) {
     const SegRow r = s.rows[blockIdx.y];
-    const int n = min(r.n_keep, kVerifySegMaxT);
+    const int n = min(r.n_keep, kDecMaxT);
     if (r.j != 0 || n <= 0) return;
     GdnCommitLayers a;
     a.state = r.gdn + s.state_off;
@@ -518,7 +518,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommi
     a.state_stride = s.state_stride; a.h_stride = s.h_stride; a.gb_stride = s.gb_stride;
     a.C = s.C; a.h_k = s.h_k; a.h_v = s.h_v; a.n_layers = s.n_layers;
     a.conv_only = s.single_in_place != 0 && r.n == 1;
-    commit_layers_body<kVerifySegMaxT>(a, n, conv_blocks);
+    commit_layers_body<kDecMaxT>(a, n, conv_blocks);
 }
 
 // n tokens from `state` (written back when `write`); SILU: the output gate is silu(z), else sigmoid(z)
@@ -1223,6 +1223,116 @@ namespace { __global__ void gpu_stamp_kernel(unsigned long long* buf, int i) {
 } }
 void gpu_stamp(unsigned long long* buf, int i, void* stream) {
     gpu_stamp_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(buf, i);
+}
+
+
+namespace {
+__global__ void compact_qwen4_tree_kernel(Qwen4TreeCompactArgs a) {
+    const int bi = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int nt = (int) blockDim.x;
+    if (bi < a.n_gdn) {
+        const size_t bc = (size_t) bi * (size_t) a.mt * (size_t) a.C;
+        const size_t bv = (size_t) bi * (size_t) a.mt * (size_t) a.HV;
+        for (int k = 1; k < a.len; ++k) {
+            const int src = a.path[k];
+            if (src != k) {
+                for (int i = tid; i < a.C; i += nt) {
+                    a.h_L[bc + (size_t) k * a.C + i] = a.h_L[bc + (size_t) src * a.C + i];
+                    a.qkv_L[bc + (size_t) k * a.C + i] = a.qkv_L[bc + (size_t) src * a.C + i];
+                }
+                for (int i = tid; i < a.HV; i += nt) {
+                    a.gate_L[bv + (size_t) k * a.HV + i] = a.gate_L[bv + (size_t) src * a.HV + i];
+                    a.beta_L[bv + (size_t) k * a.HV + i] = a.beta_L[bv + (size_t) src * a.HV + i];
+                }
+            }
+            __syncthreads();
+        }
+        return;
+    }
+    const int qi = bi - a.n_gdn;
+    if (qi < a.n_qsa) {
+        const size_t bi_idx = (size_t) qi * (size_t) a.mt * (size_t) a.idx_dim;
+        const Qwen4KvLayerCompact& kv = a.kv[qi];
+        for (int k = 1; k < a.len; ++k) {
+            const int src = a.path[k];
+            if (src != k) {
+                if (a.idx_raw_L != nullptr) {
+                    for (int i = tid; i < a.idx_dim; i += nt)
+                        a.idx_raw_L[bi_idx + (size_t) k * a.idx_dim + i] =
+                            a.idx_raw_L[bi_idx + (size_t) src * a.idx_dim + i];
+                }
+                if (kv.page_table != nullptr && kv.n_planes > 0) {
+                    const long long c_dst = (long long) a.pos0 + k;
+                    const long long c_src = (long long) a.pos0 + src;
+                    const long long p_dst = (long long) kv.page_table[c_dst / a.page_size];
+                    const long long p_src = (long long) kv.page_table[c_src / a.page_size];
+                    if (p_dst >= 0 && p_src >= 0) {
+                        const long long o_dst = c_dst % a.page_size;
+                        const long long o_src = c_src % a.page_size;
+                        for (int p = 0; p < kv.n_planes; ++p) {
+                            uint8_t* base = kv.ptr[p];
+                            const uint32_t nb = kv.bytes[p];
+                            if (base == nullptr || nb == 0) continue;
+                            const bool aligned4 = (((uintptr_t) base | (size_t) nb) & 3u) == 0;
+                            for (int h = 0; h < a.n_head_kv; ++h) {
+                                const long long r_dst = (p_dst * a.n_head_kv + h) * a.page_size + o_dst;
+                                const long long r_src = (p_src * a.n_head_kv + h) * a.page_size + o_src;
+                                uint8_t* dp = base + (size_t) r_dst * nb;
+                                const uint8_t* sp = base + (size_t) r_src * nb;
+                                if (aligned4) {
+                                    uint32_t* d4 = reinterpret_cast<uint32_t*>(dp);
+                                    const uint32_t* s4 = reinterpret_cast<const uint32_t*>(sp);
+                                    const uint32_t n4 = nb >> 2;
+                                    for (uint32_t i = (uint32_t) tid; i < n4; i += (uint32_t) nt) d4[i] = s4[i];
+                                } else {
+                                    for (uint32_t i = (uint32_t) tid; i < nb; i += (uint32_t) nt) dp[i] = sp[i];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        return;
+    }
+    const int extra = qi - a.n_qsa;
+    if (extra == 0) {
+        for (int k = 1; k < a.len; ++k) {
+            const int src = a.path[k];
+            if (src != k) {
+                if (a.hist_snap != nullptr && a.hist_floats > 0) {
+                    for (int i = tid; i < a.hist_floats; i += nt)
+                        a.hist_snap[(size_t) k * a.hist_floats + i] = a.hist_snap[(size_t) src * a.hist_floats + i];
+                }
+                if (a.pos_k != nullptr && a.n_head_kv > 0) {
+                    for (int i = tid; i < a.n_head_kv; i += nt)
+                        a.pos_k[(size_t) k * a.n_head_kv + i] = a.pos_k[(size_t) src * a.n_head_kv + i];
+                }
+            }
+            __syncthreads();
+        }
+        return;
+    }
+    if (extra == 1 && a.df_taps != nullptr && a.df_ld > 0) {
+        for (int k = 1; k < a.len; ++k) {
+            const int src = a.path[k];
+            if (src != k) {
+                for (int i = tid; i < a.df_ld; i += nt)
+                    a.df_taps[(size_t) k * a.df_ld + i] = a.df_taps[(size_t) src * a.df_ld + i];
+            }
+            __syncthreads();
+        }
+    }
+}
+}  // namespace
+
+void compact_qwen4_tree(const Qwen4TreeCompactArgs& a, void* stream) {
+    if (a.len <= 1) return;
+    const int blocks = a.n_gdn + a.n_qsa + 2;
+    compact_qwen4_tree_kernel<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(a);
+    check("compact_qwen4_tree");
 }
 
 }  // namespace basalt::kernels

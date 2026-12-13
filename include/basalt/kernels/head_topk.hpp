@@ -23,7 +23,9 @@ size_t scratch_bytes(int64_t rows, int max_columns);
 /// `row_ids` (device, `rows` entries; null: every row of the head, `rows` of them): the rows the call scores, position p
 /// scoring head row row_ids[p] (a negative entry scores nothing) and naming it by that row. A list whose length is a
 /// multiple of 128 takes the few-column producers.
+// plane_mode: 0 = raw int8 rows, 1 = bit-planed hi4 only (half bandwidth), 2 = bit-planed exact hi4+lo4.
 void run(const uint16_t* x, int columns, int block, int per, const int8_t* codes, const float* row_scales,
-         const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream);
+         const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream,
+         int plane_mode = 0);
 
 }  // namespace basalt::kernels::head_topk

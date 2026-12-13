@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 
 #include "basalt/core/loader.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
@@ -134,6 +135,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_conf_) cudaFreeHost(h_conf_);
     if (h_draws_) cudaFreeHost(h_draws_);
+    if (h_dtree_) cudaFreeHost(h_dtree_);
     if (h_stage_) cudaFreeHost(h_stage_);
     if (pred_host_) cudaFreeHost(pred_host_);
     if (succ_host_) cudaFreeHost(succ_host_);
@@ -291,31 +293,16 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
             shortlist = false;
         }
     }
-    // a span's place on the device: the section's offset less the cut codebooks before it
-    auto dev_off = [&](uint64_t off) {
-        if (!shortlist) return off;
-        return off - (off >= cut[0] + table_bytes ? table_bytes : 0) - (off >= cut[1] + table_bytes ? table_bytes : 0);
-    };
     auto in_cut = [&](uint64_t off, uint64_t bytes) {
         for (uint64_t c : cut)
             if (shortlist && off < c + table_bytes && c < off + bytes) return true;
         return false;
     };
-    {   // the section's bytes to the device, less the cut codebooks
-        w_ = (uint8_t*) dev(section.bytes - (shortlist ? 2 * table_bytes : 0), ok);
-        const uint64_t from[3] = {0, cut[0] + table_bytes, cut[1] + table_bytes};
-        const uint64_t to[3] = {cut[0], cut[1], section.bytes};
-        for (int k = 0; ok && k < (shortlist ? 3 : 1); ++k) {
-            const uint64_t a = shortlist ? from[k] : 0, z = shortlist ? to[k] : section.bytes;
-            ok = cudaMemcpy(w_ + dev_off(a), host.data() + a, z - a, cudaMemcpyHostToDevice) == cudaSuccess;
-        }
-        if (!ok) { err = "dflash2: the weights do not fit on the device"; return false; }
-    }
-    // a device tensor's bytes; one inside a cut codebook is refused
-    auto at = [&](const std::string& name, uint64_t off, uint64_t bytes) -> uint8_t* {
-        if (in_cut(off, bytes)) { err = "dflash2: tensor " + name + " overlaps the selector's codebooks"; return nullptr; }
-        return w_ + dev_off(off);
-    };
+    // Per-tensor device placement: Q8_0 projections that fit NVFP4_PLANES are repacked on load to NVFP4 (~half the
+    // VRAM and DRAM traffic; drafter-only so exact verification keeps target output unchanged).
+    const bool to_fp4 = basalt::core::exp_flag("df2_fp4", 1) != 0;
+    const bool fc_fp4 = basalt::core::exp_flag("df2_fc_fp4", 0) != 0;
+    size_t fp4_saved = 0;
     auto f32 = [&](const std::string& name, int64_t elems) -> float* {
         uint64_t off = 0;
         if (!find(name, elems, off)) return nullptr;
@@ -329,8 +316,6 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         }
         return d;
     };
-    // a projection as stored: BF16 rows, NVFP4 planes (its FP32 scale in the record), or Q8_0 blocks laid out as Q8 planes
-    // in place
     void* q8_tmp = nullptr;
     size_t q8_cap = 0;
     auto mat = [&](const std::string& name, int64_t rows, int64_t K) -> Mat {
@@ -340,46 +325,81 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         if (!err.empty() || !find_as(name, rows * K, off, type)) return m;
         const uint64_t bytes = type == "BF16" ? (uint64_t) (rows * K) * 2
                                : type == "Q8_0" ? (uint64_t) (rows * K) / 32 * 34 : (uint64_t) (rows * K) / 64 * 36;
-        uint8_t* w = at(name, off, bytes);
-        if (w == nullptr) return m;
-        m.w = w;
-        if (type == "BF16") return m;
+        if (in_cut(off, bytes)) { err = "dflash2: tensor " + name + " overlaps the selector's codebooks"; return m; }
+        if (type == "BF16") {
+            uint8_t* w = (uint8_t*) dev((size_t) bytes, ok);
+            if (!ok || cudaMemcpy(w, host.data() + off, (size_t) bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "dflash2: the weights do not fit on the device";
+                return m;
+            }
+            m.w = w;
+            return m;
+        }
         if (type == "NVFP4_PLANES") {
             const Json* sc = tens->get(name)->get("scale");
             if (sc == nullptr || !sc->is_number() || !kernels::nvfp4p::fits(rows, K)) {
                 err = "dflash2: NVFP4 tensor " + name + " lacks its scale or has a shape the engine does not run";
                 return m;
             }
+            uint8_t* w = (uint8_t*) dev((size_t) bytes, ok);
             const float v = (float) sc->num();
             float* d = (float*) dev(sizeof(float), ok);
-            if (!ok || cudaMemcpy(d, &v, sizeof v, cudaMemcpyHostToDevice) != cudaSuccess) {
+            if (!ok || cudaMemcpy(w, host.data() + off, (size_t) bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(d, &v, sizeof v, cudaMemcpyHostToDevice) != cudaSuccess) {
                 err = "dflash2: out of device memory";
                 return m;
             }
+            m.w = w;
             m.scale = d;
             m.fmt = wg::Format::Nvfp4;
             return m;
         }
         const size_t n = (size_t) (rows * K) / 32 * 34;
         if (n > q8_cap) {
-            if (q8_tmp) cudaFree(q8_tmp);
+            if (q8_tmp) { (void) cudaDeviceSynchronize(); cudaFree(q8_tmp); }
             q8_tmp = nullptr;
             q8_cap = n;
             if (cudaMalloc(&q8_tmp, n) != cudaSuccess) { err = "dflash2: out of device memory"; return m; }
         }
-        if (cudaMemcpy(q8_tmp, w, n, cudaMemcpyDeviceToDevice) != cudaSuccess) { err = "dflash2: load failed"; return m; }
+        if (cudaMemcpy(q8_tmp, host.data() + off, n, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "dflash2: load failed";
+            return m;
+        }
+        if (to_fp4 && (fc_fp4 || name != "fc.weight") && kernels::nvfp4p::fits(rows, K)) {
+            const size_t pb = kernels::nvfp4p::bytes(rows, K);
+            uint8_t* w = (uint8_t*) dev(pb, ok);
+            float* sc = (float*) dev(sizeof(float), ok);
+            if (!ok) { err = "dflash2: the weights do not fit on the device"; return m; }
+            kernels::nvfp4p::from_q8(q8_tmp, rows, K, w, sc, nullptr);
+            m.w = w;
+            m.scale = sc;
+            m.fmt = wg::Format::Nvfp4;
+            if (n > pb) fp4_saved += n - pb;
+            return m;
+        }
+        uint8_t* w = (uint8_t*) dev(n, ok);
+        if (!ok) { err = "dflash2: the weights do not fit on the device"; return m; }
         wg::q8_planes(q8_tmp, rows, K, w, nullptr);
+        m.w = w;
         m.fmt = wg::Format::Q8;
         return m;
     };
     const int groups = (int) (N / c_.conv_group);
     fc_ = mat("fc.weight", N, N * NT);
+    w_ = const_cast<uint8_t*>(fc_.w);
     hidden_norm_ = f32("hidden_norm.weight", N);
     norm_ = f32("norm.weight", N);
     sel_h_ = mat("candidate_selector.hidden_projection.weight", c_.rank, N);
     if (!shortlist) {
-        pred_ = (const uint16_t*) (w_ + pred_off);
-        succ_ = (const uint16_t*) (w_ + succ_off);
+        uint16_t* dp = (uint16_t*) dev((size_t) table_bytes, ok);
+        uint16_t* ds = (uint16_t*) dev((size_t) table_bytes, ok);
+        if (!ok || cudaMemcpy(dp, pred_data, (size_t) table_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(ds, succ_data, (size_t) table_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "dflash2: the selector codebooks do not fit on the device";
+            return false;
+        }
+        pred_ = dp;
+        succ_ = ds;
     } else if (!shortlist_selector(pred_data, succ_data, listed, err)) {
         return false;
     }
@@ -406,9 +426,13 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         D.base_a = f32(p + "attention_conv.base_kernel", 4 * N);
         D.base_f = f32(p + "mlp_conv.base_kernel", 4 * N);
     }
+    const cudaError_t se = cudaDeviceSynchronize();
     if (q8_tmp) cudaFree(q8_tmp);
     if (!err.empty()) return false;
-    if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: load failed on the device"; return false; }
+    if (se != cudaSuccess) { err = "dflash2: load failed on the device"; return false; }
+    if (fp4_saved > 0)
+        basalt::log::info("basalt dflash2", "repacked Q8_0 projections to NVFP4_PLANES (saved %.1f MiB VRAM)",
+                          (double) fp4_saved / (1u << 20));
     host.clear();
     host.shrink_to_fit();
     // the rings: a window and a block past it, so a block's own cells never cover a position the window still reads
@@ -470,11 +494,13 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     q_ids_ = (int32_t*) dev((size_t) kBatchSlots * (size_t) (B - 1) * (size_t) c_.top_k * 4, ok);
     q_p_ = (float*) dev((size_t) kBatchSlots * (size_t) (B - 1) * (size_t) c_.top_k * 4, ok);
     d_draws_ = (kernels::CandidateDraw*) dev((size_t) kBatchSlots * sizeof(kernels::CandidateDraw), ok);
+    dtree_ = (kernels::DraftTree*) dev(sizeof(kernels::DraftTree), ok);
     if (!ok || cudaHostAlloc((void**) &h_meta_, (size_t) (4 * RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_ids_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_conf_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_draws_, (size_t) kBatchSlots * sizeof(kernels::CandidateDraw), cudaHostAllocDefault) !=
-            cudaSuccess) {
+            cudaSuccess ||
+        cudaHostAlloc((void**) &h_dtree_, sizeof(kernels::DraftTree), cudaHostAllocDefault) != cudaSuccess) {
         err = "dflash2: out of device memory for its rings and scratch";
         return false;
     }
@@ -507,6 +533,19 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
             need(N, {AQ, KV, KV}, RB);
             need(AQ, {N}, RB);
             need(N, {c_.ff, c_.ff}, RB);
+            {
+                wg::Call cl;
+                cl.fmt = wg::Format::Nvfp4;
+                cl.K = N;
+                cl.epi = wg::Epilogue::SwiGLU;
+                cl.n = 2;
+                cl.m[0].rows = cl.m[1].rows = c_.ff;
+                size_t p_sz = 0, t_sz = 0;
+                wg::workspace_need(cl, p_sz, t_sz);
+                const size_t gr = (size_t) (RB + wg::kRows - 1) / wg::kRows;
+                need_p = std::max(need_p, p_sz * gr);
+                need_t = std::max(need_t, t_sz * gr);
+            }
             need(c_.ff, {N}, RB);
             need(N, {c_.rank}, RB);
         }
@@ -875,7 +914,8 @@ bool Dflash2Drafter::ensure_mask_rows(cudaStream_t s, std::string& err) {
 
 void Dflash2Drafter::record_draft_body(int sess, const int32_t* pos3, const int32_t* pos_dev, const int32_t* min_pos_dev,
                                        const kernels::CandidateDraw* draw_dev, int64_t pos_host, int64_t min_pos_host,
-                                       const kernels::CandidateDraw& draw_host, bool pdl_on, cudaStream_t s) {
+                                       const kernels::CandidateDraw& draw_host, bool pdl_on, cudaStream_t s,
+                                       const float* tree_inv_temp_dev) {
     const int B = c_.block, D1 = B - 1;
     const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim;
     const int groups = (int) (N / c_.conv_group);
@@ -940,26 +980,44 @@ void Dflash2Drafter::record_draft_body(int sess, const int32_t* pos3, const int3
             gemm(w, r, y, 1, N, act_, B, lane_[0].ws, s);
         }
         kernels::dyn_conv2_bf16(xn_, dyn_, 4LL * groups, D.base_f, act_, B, N, c_.conv_group, s, &segs);
-        {
+        const bool fuse_sw = D.gate.fmt == wg::Format::Nvfp4 && D.up.fmt == wg::Format::Nvfp4 &&
+                             basalt::core::exp_flag("df2_swiglu_fuse", 1) != 0;
+        const void* down_act = act_;
+        if (fuse_sw) {
+            wg::Call cl;
+            cl.fmt = wg::Format::Nvfp4;
+            cl.K = N;
+            cl.n = 2;
+            cl.epi = wg::Epilogue::SwiGLU;
+            cl.act_out = g_;
+            cl.m[0] = {D.gate.w, c_.ff, D.gate.scale, nullptr, c_.ff};
+            cl.m[1] = {D.up.w, c_.ff, D.up.scale, nullptr, c_.ff};
+            wg::gemm(cl, act_, B, lane_[0].ws, s);
+            down_act = g_;
+        } else {
             const Mat* w[2] = {&D.gate, &D.up};
             const int64_t r[2] = {c_.ff, c_.ff};
             float* y[2] = {g_, u_};
             gemm(w, r, y, 2, N, act_, B, lane_[0].ws, s, kernels::q8mma::Table::SwiGLU);
+            kernels::swiglu_bf16(g_, u_, act_, B, c_.ff, c_.ff, s);
         }
-        kernels::swiglu_bf16(g_, u_, act_, B, c_.ff, c_.ff, s);
         {
             const Mat* w[1] = {&D.down};
             const int64_t r[1] = {N};
             float* y[1] = {tmp_};
-            gemm(w, r, y, 1, c_.ff, act_, B, lane_[0].ws, s, kernels::q8mma::Table::Projection);
+            gemm(w, r, y, 1, c_.ff, down_act, B, lane_[0].ws, s, kernels::q8mma::Table::Projection);
         }
         kernels::dyn_conv2_add(tmp_, dyn_ + 2 * groups, 4LL * groups, D.base_f + 2 * N, x_, B, N, c_.conv_group, s, &segs);
     }
     // rows 1 .. B - 1: the head's candidates, the selector's projection, one path through them
     wg::norm_pack(x_ + N, norm_, c_.eps, N, D1, act_, xn_, s);
     if (topk_scr_ != nullptr) {
+        const int pm = (head_ != nullptr && head_->i8_planed())
+                           ? (basalt::core::exp_flag("df2_head_hi4", 0) != 0 ? 1
+                              : (basalt::core::exp_flag("df2_head_hi6", 1) != 0 ? 3 : 2))
+                           : 0;
         kernels::head_topk::run(static_cast<const uint16_t*>(act_), D1, D1, D1, i8_codes_, i8_scales_, map_,
-                                map_ != nullptr ? n_rows_ : n_vocab_, lp_, kernels::kLogprobStride, topk_scr_, s);
+                                map_ != nullptr ? n_rows_ : n_vocab_, lp_, kernels::kLogprobStride, topk_scr_, s, pm);
     } else {
         kernels::native_quantize_q8_1(xn_, hq_, (int) N, D1, s);
         head_logits(hq_, D1, s);
@@ -973,9 +1031,16 @@ void Dflash2Drafter::record_draft_body(int sess, const int32_t* pos3, const int3
     }
     kernels::candidate_path(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, ids_, conf_, draw_host, s,
                             nullptr, nullptr, pairs_, {col_of_, pred_all_, succ_all_}, draw_dev);
+    const bool tree_on = basalt::core::exp_flag("df2_tree", 0) != 0 && dtree_ != nullptr && h_dtree_ != nullptr;
+    if (tree_on) {
+        const int tnodes = std::clamp((int) basalt::core::exp_flag("df2_tree_nodes", 8), 2, 32);
+        kernels::candidate_tree(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, tnodes,
+                                dtree_, s, nullptr, nullptr, {col_of_, pred_all_, succ_all_}, tree_inv_temp_dev);
+    }
     pdl.reset();
     cudaMemcpyAsync(h_ids_, ids_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
     cudaMemcpyAsync(h_conf_, conf_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
+    if (tree_on) cudaMemcpyAsync(h_dtree_, dtree_, sizeof(kernels::DraftTree), cudaMemcpyDeviceToHost, s);
 }
 
 bool Dflash2Drafter::capture_draft_graph(int sess, std::string& err) {
@@ -992,9 +1057,10 @@ bool Dflash2Drafter::capture_draft_graph(int sess, std::string& err) {
             return false;
         }
         kernels::pdl_count() = 0;
-        cudaMemcpyAsync(tok_, h_meta_, (size_t) (3 + 3 * B) * 4, cudaMemcpyHostToDevice, own_);
+        cudaMemcpyAsync(tok_, h_meta_, (size_t) (4 + 3 * B) * 4, cudaMemcpyHostToDevice, own_);
         cudaMemcpyAsync(d_draws_, h_draws_, sizeof(kernels::CandidateDraw), cudaMemcpyHostToDevice, own_);
-        record_draft_body(sess, pos3, pos_dev, min_pos_dev, d_draws_, 0, 0, zero_draw, pdl_on, own_);
+        record_draft_body(sess, pos3, pos_dev, min_pos_dev, d_draws_, 0, 0, zero_draw, pdl_on, own_,
+                          reinterpret_cast<const float*>(tok_ + 3 + 3 * B));
         pdl_n = kernels::pdl_count();
         cudaGraph_t graph = nullptr;
         const cudaError_t ce = cudaStreamEndCapture(own_, &graph);
@@ -1039,7 +1105,7 @@ bool Dflash2Drafter::warm_draft_graph(int sess, std::string& err) {
 }
 
 bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err,
-                           const kernels::CandidateDraw* draw_in) {
+                           const kernels::CandidateDraw* draw_in, float tree_inv_temp) {
     if (sess < 0 || (size_t) sess >= rings_.size() || head_ == nullptr) {
         err = "dflash2: a draft for a session the drafter does not hold";
         return false;
@@ -1053,6 +1119,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     for (int t = 0; t < B; ++t) h_meta_[1 + 3 * t] = h_meta_[2 + 3 * t] = h_meta_[3 + 3 * t] = (int32_t) (pos + t);
     h_meta_[1 + 3 * B] = (int32_t) pos;
     h_meta_[2 + 3 * B] = (int32_t) min_pos;
+    std::memcpy(&h_meta_[3 + 3 * B], &tree_inv_temp, sizeof(float));
     kernels::CandidateDraw draw{};
     if (draw_in != nullptr && draw_in->temperature > 0.0f) {
         draw = *draw_in;
@@ -1079,8 +1146,9 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         }
     }
     if (!ensure_mask_rows(s, err)) return false;
-    cudaMemcpyAsync(tok_, h_meta_, (size_t) (1 + 3 * B) * 4, cudaMemcpyHostToDevice, s);
-    record_draft_body(sess, tok_ + 1, nullptr, nullptr, nullptr, pos, min_pos, draw, kernels::pdl_requested(), s);
+    cudaMemcpyAsync(tok_, h_meta_, (size_t) (4 + 3 * B) * 4, cudaMemcpyHostToDevice, s);
+    record_draft_body(sess, tok_ + 1, nullptr, nullptr, nullptr, pos, min_pos, draw, kernels::pdl_requested(), s,
+                      reinterpret_cast<const float*>(tok_ + 3 + 3 * B));
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: draft failed on the device"; return false; }
     ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ++rounds;
@@ -1222,8 +1290,12 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
         gemm(w, r, y, 1, N, act_, RB, lane_[0].ws, s);
     }
     if (topk_scr_ != nullptr) {   // rows 1 .. B - 1 of each block
+        const int pm = (head_ != nullptr && head_->i8_planed())
+                           ? (basalt::core::exp_flag("df2_head_hi4", 0) != 0 ? 1
+                              : (basalt::core::exp_flag("df2_head_hi6", 1) != 0 ? 3 : 2))
+                           : 0;
         kernels::head_topk::run(static_cast<const uint16_t*>(act_), count * D1, B, D1, i8_codes_, i8_scales_, map_,
-                                map_ != nullptr ? n_rows_ : n_vocab_, lp_, kernels::kLogprobStride, topk_scr_, s);
+                                map_ != nullptr ? n_rows_ : n_vocab_, lp_, kernels::kLogprobStride, topk_scr_, s, pm);
     } else {   // the head's logits a block at a time (its rows are one block's)
         for (int i = 0; i < count; ++i) {
             const size_t r1 = (size_t) i * B + 1;
@@ -1271,11 +1343,15 @@ int Dflash2Drafter::take_batch(int i, cudaStream_t s, int32_t* ids, float* conf,
     return n;
 }
 
-int Dflash2Drafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n) {
+int Dflash2Drafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n, kernels::DraftTree* tree) {
     cudaStreamSynchronize(s);
     const int n = std::min(drafts(), max_n);
     std::copy(h_ids_, h_ids_ + n, ids);
     std::copy(h_conf_, h_conf_ + n, conf);
+    if (tree != nullptr) {
+        if (basalt::core::exp_flag("df2_tree", 0) != 0 && h_dtree_ != nullptr) *tree = *h_dtree_;
+        else tree->n_nodes = 0;
+    }
     return n;
 }
 

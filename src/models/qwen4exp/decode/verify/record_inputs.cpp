@@ -75,6 +75,9 @@ bool Verifier::WindowRecorder::inputs() {
         sg.add(v_.pos_ + MT * (NH + NKV), v_.m_pos_ + MT * (NH + NKV), (int64_t) T * IQ);
         copy_i32_segs_from_mapped(sg, cs);
     }
+    if (v_.tree_rec_ && v_.dtree_d_ != nullptr && v_.m_dtree_ != nullptr)
+        copy_i32_from_mapped(reinterpret_cast<int32_t*>(v_.dtree_d_), reinterpret_cast<const int32_t*>(v_.m_dtree_),
+                             (int64_t) (sizeof(DraftTree) / sizeof(int32_t)), cs);
     // the head's first exact row, read once here: every block of the head's kernels reads it, and a read of the mapped
     // word crosses the link
     if (!v_.batch_rec_ && v_.head_from_d_ != nullptr) copy_i32_from_mapped(v_.head_from_d_, v_.m_head_from_, 1, cs);

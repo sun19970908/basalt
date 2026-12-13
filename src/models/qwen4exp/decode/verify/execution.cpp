@@ -12,6 +12,7 @@
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/core/progress.hpp"
@@ -55,6 +56,256 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     last_pos0_ = pos0;
     for (int t = 0; t < T; ++t) last_tokens_[t] = tokens[t];
     staged_ = true;
+}
+
+void Verifier::stage_inputs_tree(int T, const basalt::kernels::DraftTree& tree, int64_t pos0) {
+    using namespace basalt::kernels;
+    const ModelGeometry& g = *g_;
+    const QsaShapes s = shapes_of(g);
+    *h_dtree_ = tree;
+    int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
+    int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
+    for (int t = 0; t < T; ++t) {
+        h_tok_[t] = tree.tokens[t];
+        qsa_step_fill(h_step_ + t * kStepCount, pos0 + t, s);
+        const int32_t rope_pos = (int32_t) (pos0 + tree.depth[t]) + solo_rope_off_;
+        for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = rope_pos;
+        for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rope_pos;
+        for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rope_pos;
+    }
+    *(volatile uint32_t*) h_seq_ = 0;
+    *(volatile uint32_t*) h_flag_ = 0;
+    *(volatile uint32_t*) (h_flag_ + 8) = 0;
+    *(volatile uint32_t*) h_flagA_ = 0;
+    *(volatile uint32_t*) h_flagB_ = 0;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    last_t_ = T;
+    last_pos0_ = pos0;
+    for (int t = 0; t < T; ++t) last_tokens_[t] = tree.tokens[t];
+    staged_ = false;
+}
+
+bool Verifier::run_tree(int T, const basalt::kernels::DraftTree& tree, int64_t pos0, PoolMultiFn pool, void* user,
+                        int32_t* out_tokens, int& n_accepted, std::string& err) {
+    using namespace basalt::kernels;
+    const std::function<void()> served = std::move(served_hook_);
+    served_hook_ = nullptr;
+    if (next_ != nullptr || ple_dev_ != nullptr) {
+        err = "verify: run_tree requires single-stage host-PLE verifier";
+        return false;
+    }
+    if (!commit_flush(err)) return false;
+    if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
+    const OnDevice on_device(device_);
+    last_batch_ = false;
+    if (T < 2 || T > solo_max_t() || T > tree.n_nodes) { err = "verify: tree window size out of range"; return false; }
+    if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
+    if (wait_abort_code() != 0) { err = "verify: a device wait timed out in an earlier window; restart the engine"; return false; }
+    const ModelGeometry& g = *g_;
+    SessionState& ss = *ss_;
+    if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
+    if (!refresh_ar(err) || !capture(T, err, true) || !capture_commit(err)) return false;
+    DecodeGaps& gm = decode_gaps();
+    gm.mark(11);
+    const Clock::time_point t0 = Clock::now();
+    decode_events().record(DecodeEvents::kRunEntry, cs_, 1);
+    stage_inputs_tree(T, tree, pos0);
+    const bool ple_on = ss.ple.ready() && ple_stage();
+    const bool do_ple = ple_on;
+    fl_.ple_rows.resize((size_t) kVerifyMaxT * PLE_N_HEADS);
+    uint32_t* const ple_rows = fl_.ple_rows.data();
+    if (do_ple) {
+        for (int t = 0; t < T; ++t) {
+            int32_t prev[2];
+            if (t == 0) {
+                prev[0] = ss.ple_prev[0];
+                prev[1] = ss.ple_prev[1];
+            } else {
+                const int p1 = tree.parent[t];
+                const int p2 = p1 >= 0 ? tree.parent[p1] : -1;
+                prev[1] = p1 >= 0 ? tree.tokens[p1] : ss.ple_prev[1];
+                prev[0] = p2 >= 0 ? tree.tokens[p2] : ss.ple_prev[1];
+            }
+            ngram_rows(&tree.tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
+        }
+        ss.ple.table->prefetch_batch(ple_rows, (size_t) T);
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    gm.mark(12);
+    const bool tail = tail_on();
+    gs_split_ = tail && gs_mixl_ != nullptr;
+    if (gs_split_ && !gs_live_ && !gs_move(true, err)) return false;
+    if (tail && !dm_begin(err, &gm)) return false;
+    ms_host += ms_since(t0);
+    if (prof_on_) decode_gaps().verify_end = 0;
+    const Clock::time_point tl = Clock::now();
+    DecodeEvents& dev = decode_events();
+    dev.stamp(5);
+    if (dev.on) { dev.next_window(); dev.record(DecodeEvents::kVerifyPre, cs_); }
+    if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+    if (!finisher_on() || (commit_pending_ && !commit_begun())) order_after_commit(true);
+    if (wait_ev_ != nullptr) { cudaStreamWaitEvent(cs_, wait_ev_, 0); wait_ev_ = nullptr; }
+    *(volatile int32_t*) h_head_from_ = head_sampling_ ? std::clamp(head_from_, 0, T) : T;
+    head_from_ = 0;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    set_head_keep(head_keep());
+    if (!hs_launch(T, err)) {
+        if (tail) { release_gpu_waits(5000); (void) peer_released(); }
+        return false;
+    }
+    const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_tree_[T] : exec_tree_[T], cs_);
+    in_place_run_ = -1;
+    dev.record(DecodeEvents::kVerifyPost, cs_);
+    ms_launch += ms_since(tl);
+    if (le != cudaSuccess) {
+        if (tail) { release_gpu_waits(5000); (void) peer_released(); }
+        err = std::string("verify: tree launch: ") + cudaGetErrorString(le);
+        return false;
+    }
+    lz_pending_ = false;
+    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    const bool biased = sampling_.logit_bias != nullptr;
+    const bool early_sample = le_ >= g.n_layers && head_sampling_ && (sampled || hist_d_ != nullptr || biased);
+    top_valid_ = false;
+    if (early_sample) {
+        SamplerParams sp = sampling_;
+        sp.counter = (uint64_t) pos0;
+        sp.row_offsets = dtree_d_->depth;
+        sp.n_drawn = 0;
+        sp.drafts = nullptr;
+        sp.q_ids = nullptr;
+        sp.q_p = nullptr;
+        sp.q_n = 0;
+        if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, err)) {
+            release_gpu_waits(5000);
+            (void) peer_released();
+            return false;
+        }
+        sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, nullptr, 0, nullptr, cs_);
+    }
+    (void) cudaStreamQuery(cs_);
+    taps_hook_ = nullptr;
+    if (auto f = take_post_launch()) f();
+    gm.mark(15);
+    fl_.T = T;
+    fl_.pos0 = pos0;
+    fl_.k = 0;
+    fl_.waiting = false;
+    fl_.do_ple = do_ple;
+    fl_.sampled = sampled;
+    fl_.biased = biased;
+    fl_.early_sample = early_sample;
+    fl_.probe = false;
+    if (ar_on()) {
+        if (do_ple) {
+            const Clock::time_point tp = Clock::now();
+            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                release_gpu_waits(5000);
+                (void) peer_released();
+                return false;
+            }
+            ms_host += ms_since(tp);
+        }
+        ar_handoff();
+    } else {
+        const bool ple_early = (ple_side_[ar_off_ ? 1 : 0] || lb_ == 1) && do_ple;
+        if (ple_early) {
+            const Clock::time_point tp = Clock::now();
+            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                release_gpu_waits(5000);
+                (void) peer_released();
+                return false;
+            }
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            basalt::platform::store_fence();
+            *(volatile uint32_t*) (h_flag_ + 8) = 1;
+            ms_host += ms_since(tp);
+        }
+        fl_.ple_early = ple_early;
+    }
+    if (!run_serve(pool, user, err)) return false;
+    if (served) served();
+    int32_t raw_out[32] = {};
+    if (!run_end(raw_out, err)) return false;
+    int path[32];
+    int L = 0;
+    int cur = 0;
+    while (L < T) {
+        path[L] = cur;
+        const int32_t tok = raw_out[cur];
+        out_tokens[L] = tok;
+        ++L;
+        int child = -1;
+        for (int c = cur + 1; c < T; ++c) {
+            if (tree.parent[c] == cur && tree.tokens[c] == tok) {
+                child = c;
+                break;
+            }
+        }
+        if (child < 0) break;
+        cur = child;
+    }
+    n_accepted = L - 1;
+    for (int k = 0; k < L; ++k) last_tokens_[k] = tree.tokens[path[k]];
+    bool need_compact = false;
+    for (int k = 1; k < L; ++k) need_compact = need_compact || (path[k] != k);
+    if (need_compact) {
+        Qwen4TreeCompactArgs ca{};
+        ca.h_L = h_L_; ca.qkv_L = qkv_L_; ca.gate_L = gate_L_; ca.beta_L = beta_L_;
+        ca.n_gdn = (int) g.n_gdn_layers();
+        ca.mt = max_t_;
+        ca.C = (int) g.ssm_conv_channels;
+        ca.HV = (int) g.ssm_v_heads;
+        if (ss.ple.ready() && ple_stage()) {
+            ca.hist_snap = hist_snap_;
+            ca.hist_floats = (int) ((int64_t) NG_HIST * ple_hc_dim());
+        }
+        ca.idx_raw_L = idx_raw_L_;
+        ca.n_qsa = (int) g.n_qsa_layers();
+        ca.idx_dim = (int) g.idx_key_dim;
+        ca.pos_k = pos_ + (size_t) max_t_ * g.n_head;
+        ca.n_head_kv = (int) g.n_head_kv;
+        ca.page_size = (int) shapes_of(g).page_size;
+        ca.df_taps = df_taps_;
+        ca.df_ld = (int) df_ld_;
+        ca.pos0 = pos0;
+        const int hd = (int) g.head_dim;
+        for (int qi = 0; qi < ca.n_qsa && qi < Qwen4TreeCompactArgs::kMaxQsa; ++qi) {
+            const QsaState& st = ss.qsa_states[(size_t) qi];
+            Qwen4KvLayerCompact& kv = ca.kv[qi];
+            kv.page_table = st.page_table;
+            auto add = [&](void* ptr, uint32_t nb) {
+                if (ptr != nullptr && kv.n_planes < 4) {
+                    kv.ptr[kv.n_planes] = (uint8_t*) ptr;
+                    kv.bytes[kv.n_planes] = nb;
+                    ++kv.n_planes;
+                }
+            };
+            if (st.kv_k8v5) {
+                add(st.k_q80, (uint32_t) kv8_key_bytes((uint64_t) hd));
+                add(st.v_q51, (uint32_t) kv8_value_bytes((uint64_t) hd));
+            } else if (st.kv_hybrid) {
+                add(st.k_q, (uint32_t) hd);
+                add(st.k_scale, (uint32_t) ((hd / 64) * 2));
+                add(st.v_q4, (uint32_t) ((hd / 32) * 18));
+            } else if (st.kv_q4) {
+                add(st.k_q4, (uint32_t) ((hd / 32) * 18));
+                add(st.v_q4, (uint32_t) ((hd / 32) * 18));
+            } else if (st.kv_int8) {
+                add(st.k_q, (uint32_t) hd);
+                add(st.v_q, (uint32_t) hd);
+                add(st.k_scale, (uint32_t) ((hd / 64) * 2));
+                add(st.v_scale, (uint32_t) ((hd / 64) * 2));
+            } else {
+                add(st.k_pool, (uint32_t) (hd * 2));
+                add(st.v_pool, (uint32_t) (hd * 2));
+            }
+        }
+        ca.len = L;
+        for (int k = 0; k < L; ++k) ca.path[k] = path[k];
+        compact_qwen4_tree(ca, cs_);
+    }
+    return true;
 }
 
 // One window through every stage: all of them launch first (a later stage's graph waits on the hand-off flag its

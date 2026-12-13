@@ -66,6 +66,7 @@ int QfnSession::batch_rows() const {
     if (e_.solo() || e_.turns) return 0;
     return std::min(e_.ver.zero_doorbell() ? basalt::kernels::kVerifyMaxT : basalt::kernels::kVerifyHostMaxT, e_.ver.max_t());
 }
+bool QfnSession::timed_windows() const { return basalt::core::exp_flag("timed_win", 1) != 0; }
 int QfnSession::max_window() const { return e_.solo() ? (e_.mtp_on || e_.df_on ? e_.S : 1) : e_.batch_spec ? e_.S : 1; }
 int64_t QfnSession::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& QfnSession::batch_shared() { return e_.slot_shared; }
@@ -357,6 +358,7 @@ Result QfnSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const
 // the drafts the draft-length rule keeps, as the chain applied it, within the drafter's windows
 int QfnSession::own_window(const float* chance, int n) const {
     const int cap = (e_.df_on || e_.dm_on) ? e_.S : e_.S_mtp;
+    if (n > 0 && chance != nullptr && chance[0] > 1.5f) return std::min(cap, n + 1);
     if (solo_now() && e_.solo_rule_on_ && !e_.df_on && !e_.dm_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
     int T = 1;
     const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum_ : cum_;
@@ -613,6 +615,8 @@ Result QfnSession::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
 }
 
 QfnSession::ExpertCounts QfnSession::expert_counts() const {
+    const std::string pr = e_.ver.profile_report();
+    if (!pr.empty()) basalt::log::info("basalt solo-profile", "GPU stages (ms/window):%s", pr.c_str());
     const basalt::program::serve::LookupCounts c = e_.lookup_counts_now();
     ExpertCounts o;
     o.hits = c.hits;

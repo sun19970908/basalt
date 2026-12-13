@@ -51,6 +51,7 @@ struct PleWindowArgs {
     /// history, which its rows advance in order, as a window of that segment alone would.
     const SegRow* segs = nullptr;
     float* scratch = nullptr;           ///< 2 * T * 10240 floats
+    const int32_t* tree_parent = nullptr;   ///< optional [T] tree parent indices (-1 for root)
     int T = 0;
 };
 void native_ple_window(const PleWindowArgs& a, const PleWeights& w, void* stream);

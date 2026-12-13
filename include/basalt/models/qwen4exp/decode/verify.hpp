@@ -28,6 +28,7 @@
 #include "basalt/core/expert_source.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
@@ -175,8 +176,9 @@ public:
     int max_t() const { return max_t_; }
     /// The bytes of the device arena init carved.
     uint64_t arena_held() const { return arena_held_; }
+    static constexpr int kSoloGraphCap = basalt::kernels::kDecMaxT;
     /// The rows of one solo window (a single sequence's): the graphs of those are captured for 1..solo_max_t().
-    int solo_max_t() const { return max_t_ < basalt::kernels::kVerifySegMaxT ? max_t_ : basalt::kernels::kVerifySegMaxT; }
+    int solo_max_t() const { return max_t_ < solo_cap_ ? max_t_ : solo_cap_; }
     /// The rows of a batch window the device-planned MoE tail holds (0: the tail is off; a window of more rows plans its
     /// experts on the host).
     int dm_rows() const { return dm_ != nullptr ? dm_rows_ : 0; }
@@ -197,6 +199,11 @@ public:
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    /// Tree-structured speculative verify window: evaluates `tree.tokens[0..T)` with exact ancestor GDN/PLE/QSA
+    /// dependencies, draws exact target tokens at `pos0 + depth[t]`, walks the accepted branch, and compacts GPU
+    /// state in-place so `commit(n_accepted + 1)` and `dflash2.commit` see a contiguous prefix.
+    bool run_tree(int T, const basalt::kernels::DraftTree& tree, int64_t pos0, PoolMultiFn pool, void* user,
+                  int32_t* out_tokens, int& n_accepted, std::string& err);
     /// Row `t` of the last window's head logits (n_vocab floats) to the host, every one exact. Valid after run().
     bool copy_logits(int t, float* host) const;
     /// Rows t0..t0+n of the last window's head: picks[t]'s log probability and the row's `top` likeliest tokens,
@@ -511,7 +518,8 @@ private:
     bool dm_end(std::string& err);         ///< the peer window's end
     void dm_free();
     std::string peer_released();           ///< after a release: whether the peer window ended (see dm_note)
-    bool capture(int T, std::string& err);
+    bool capture(int T, std::string& err, bool tree = false);
+    void stage_inputs_tree(int T, const basalt::kernels::DraftTree& tree, int64_t pos0);
     // run(), in three parts: the launch, the host's serving of the rings, the finish
     bool run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after = nullptr);
     bool run_serve(PoolMultiFn pool, void* user, std::string& err);
@@ -559,6 +567,7 @@ private:
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
+    bool tree_rec_ = false;                ///< record_window is capturing a UBTree window
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
     /// One window graph per (hand-off base, row count, doorbell variant) and one commit graph per row count.  Which
     /// slots the rows are is data (the staged segment tables), so a membership change re-records nothing.
@@ -699,12 +708,17 @@ private:
     cudaStream_t ple_s_ = nullptr;   // layer 1's PLE projections, from the window's start
     cudaEvent_t ev_ple_fork_ = nullptr, ev_ple_join_ = nullptr;
     bool ple_side_[2] = {};          // the window's graph computes them there (the host raises h_flag_[8] with the rows), per graph variant (exec_, exec_nr_)
-    cudaGraphExec_t exec_[9] = {};
-    cudaGraphExec_t exec_nr_[9] = {};   // the doorbell variant of a stage that is all-resident otherwise
+    int solo_cap_ = basalt::kernels::kVerifySegMaxT;
+    cudaGraphExec_t exec_[kSoloGraphCap + 1] = {};
+    cudaGraphExec_t exec_nr_[kSoloGraphCap + 1] = {};   // the doorbell variant of a stage that is all-resident otherwise
+    cudaGraphExec_t exec_tree_[kSoloGraphCap + 1] = {};
+    cudaGraphExec_t exec_nr_tree_[kSoloGraphCap + 1] = {};
     cudaGraphExec_t commit_exec_[2] = {};   // the commit by its form: every GDN layer, or the first with the later ones lazy (lazy_on)
     struct SoloGraphs {
-        cudaGraphExec_t exec[9] = {}, exec_nr[9] = {}, commit[2] = {};
-        bool stale[9] = {}, stale_nr[9] = {}, stale_commit[2] = {};   // still pointed at an earlier session
+        cudaGraphExec_t exec[kSoloGraphCap + 1] = {}, exec_nr[kSoloGraphCap + 1] = {},
+                        exec_tree[kSoloGraphCap + 1] = {}, exec_nr_tree[kSoloGraphCap + 1] = {}, commit[2] = {};
+        bool stale[kSoloGraphCap + 1] = {}, stale_nr[kSoloGraphCap + 1] = {},
+             stale_tree[kSoloGraphCap + 1] = {}, stale_nr_tree[kSoloGraphCap + 1] = {}, stale_commit[2] = {};   // still pointed at an earlier session
         uint64_t bound = 0;   // when its session was last bound (bind_tick_)
     };
     uint64_t bind_tick_ = 0;
@@ -713,12 +727,14 @@ private:
     // captured); a session bound without one and not given a new one takes the least recently bound slot's set, and each
     // graph is pointed at it on its next capture (cudaGraphExecUpdate of the same work, no new memory).
     SessionState* home_ss_ = nullptr;
-    bool stale_[9] = {}, stale_nr_[9] = {}, stale_commit_[2] = {};
+    bool stale_[kSoloGraphCap + 1] = {}, stale_nr_[kSoloGraphCap + 1] = {},
+         stale_tree_[kSoloGraphCap + 1] = {}, stale_nr_tree_[kSoloGraphCap + 1] = {}, stale_commit_[2] = {};
     /// `graph` into `ex`: an update of a graph that points at another session's state, else a new instance.
     bool place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, unsigned long long flags);
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
+    basalt::kernels::DraftTree* h_dtree_ = nullptr; basalt::kernels::DraftTree* m_dtree_ = nullptr;
     int32_t* h_step_ = nullptr;  int32_t* m_step_ = nullptr;    // T * kStepCount
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     // [n_keep, n_keep-1, pos_0 .. pos_{T-1}, the GDN layers' in-place words (GdnCommitLayers::in_place), epoch]
@@ -801,6 +817,7 @@ private:
     void* arena_ = nullptr;
     uint64_t arena_held_ = 0;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
+    basalt::kernels::DraftTree* dtree_d_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1

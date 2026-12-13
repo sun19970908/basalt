@@ -329,6 +329,7 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
             else y1[(size_t) (k0 + k) * ldy1 + (g - n0)] = sum;
         }
     }
+    pdl_launch_dependents();
 }
 
 int sm_count() {

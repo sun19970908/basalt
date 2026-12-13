@@ -123,7 +123,7 @@ public:
     /// When `draw` is non-null with temperature > 0, draws drafts from softmax(score / draw->temperature) and writes the
     /// exact top-k proposal distribution into last_q_ids_dev() / last_q_p_dev() for speculative rejection sampling.
     bool draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err,
-               const kernels::CandidateDraw* draw = nullptr);
+               const kernels::CandidateDraw* draw = nullptr, float tree_inv_temp = 1.0f);
     const int32_t* last_ids_dev() const { return ids_; }
     const int32_t* last_q_ids_dev() const { return q_ids_; }
     const float* last_q_p_dev() const { return q_p_; }
@@ -131,7 +131,8 @@ public:
     const int32_t* batch_q_ids_dev(int i) const { return q_ids_ + (size_t) i * (size_t) drafts() * (size_t) c_.top_k; }
     const float* batch_q_p_dev(int i) const { return q_p_ + (size_t) i * (size_t) drafts() * (size_t) c_.top_k; }
     /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
-    int take(cudaStream_t s, int32_t* ids, float* conf, int max_n);
+    /// If `tree` is non-null and `df2_tree` is enabled, copies the latest UBTree proposal into `*tree`.
+    int take(cudaStream_t s, int32_t* ids, float* conf, int max_n, kernels::DraftTree* tree = nullptr);
     /// Pre-captures and uploads session `sess`'s solo draft CUDA graph on an idle device (safe no-op if unavailable).
     bool warm_draft_graph(int sess, std::string& err);
     /// Blocks for `count` sessions (count <= kBatchSlots), in passes of pass_slots() sessions: session sess[i]'s block
@@ -175,7 +176,8 @@ private:
     bool ensure_mask_rows(cudaStream_t s, std::string& err);
     void record_draft_body(int sess, const int32_t* pos3, const int32_t* pos_dev, const int32_t* min_pos_dev,
                            const kernels::CandidateDraw* draw_dev, int64_t pos_host, int64_t min_pos_host,
-                           const kernels::CandidateDraw& draw_host, bool pdl_on, cudaStream_t s);
+                           const kernels::CandidateDraw& draw_host, bool pdl_on, cudaStream_t s,
+                           const float* tree_inv_temp_dev = nullptr);
     bool capture_draft_graph(int sess, std::string& err);
 
     Dflash2Config c_;
@@ -251,6 +253,8 @@ private:
     float* q_p_ = nullptr;       // [kBatchSlots][block-1][top_k] proposal probs on device (drawn drafts)
     kernels::CandidateDraw* d_draws_ = nullptr;   // [kBatchSlots] per-slot CandidateDraw on device
     kernels::CandidateDraw* h_draws_ = nullptr;   // pinned host staging for d_draws_
+    kernels::DraftTree* dtree_ = nullptr;         // solo UBTree proposal on device
+    kernels::DraftTree* h_dtree_ = nullptr;       // pinned host copy of dtree_
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;
     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned

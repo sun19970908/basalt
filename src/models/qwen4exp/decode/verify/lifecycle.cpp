@@ -23,6 +23,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -58,12 +59,20 @@ Verifier::~Verifier() {
         if (e) cudaGraphExecDestroy(e);
     for (auto& e : exec_nr_)
         if (e) cudaGraphExecDestroy(e);
+    for (auto& e : exec_tree_)
+        if (e) cudaGraphExecDestroy(e);
+    for (auto& e : exec_nr_tree_)
+        if (e) cudaGraphExecDestroy(e);
     for (auto& e : commit_exec_)
         if (e) cudaGraphExecDestroy(e);
     for (auto& kv : solo_sets_) {
         for (auto& e : kv.second.exec)
             if (e) cudaGraphExecDestroy(e);
         for (auto& e : kv.second.exec_nr)
+            if (e) cudaGraphExecDestroy(e);
+        for (auto& e : kv.second.exec_tree)
+            if (e) cudaGraphExecDestroy(e);
+        for (auto& e : kv.second.exec_nr_tree)
             if (e) cudaGraphExecDestroy(e);
         for (auto& e : kv.second.commit)
             if (e) cudaGraphExecDestroy(e);
@@ -114,7 +123,7 @@ Verifier::~Verifier() {
     if (skip_) cudaFree(skip_);
     if (slot_off_d_) cudaFree(slot_off_d_);
     if (arena_) cudaFree(arena_);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
+    void* hosts[] = {h_tok_, h_dtree_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
                      h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
@@ -145,6 +154,7 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
     Bump b;
     b.base = base;
     tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * basalt::kernels::kStepCount);
+    dtree_d_ = b.take<basalt::kernels::DraftTree>(1);
     pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T + nG);
     ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
     mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
@@ -188,6 +198,9 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
     }
     if (head_ != nullptr && head_->planes_planned()) {
         vhead_scratch_ = b.take<uint8_t>(basalt::kernels::q80p_vhead_scratch_bytes());
+        head_keep_d_ = b.take<int32_t>(1);
+    } else if (head_ != nullptr && head_->i8_planed_planned()) {
+        vhead_scratch_ = b.take<uint8_t>(basalt::kernels::w8a8_vhead_scratch_bytes());
         head_keep_d_ = b.take<int32_t>(1);
     }
     hist_snap_ = b.take<float>(T * HS);
@@ -279,6 +292,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 
     // ---- mapped staging
     bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
+              mapped(sizeof(basalt::kernels::DraftTree) + 16, (void**) &h_dtree_, (void**) &m_dtree_) &&
               mapped(T * basalt::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
               mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_) &&
               mapped((3 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
@@ -386,6 +400,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                          ? basalt::kernels::kMidChainMaxT : 4;
         gdn_in_place_ = basalt::core::exp_flag("gdn_in_place", 1) != 0;
         mid_rec_flags_ = basalt::core::exp_flag("mid_rec_flags", 0) != 0;
+        if (g.n_embd == 2048 && lb_ == 0 && le_ >= g.n_layers && peer_ == nullptr && xpeers_.empty()) {
+            int want = (int) basalt::core::exp_flag("solo_max_t", 8);
+            if (basalt::core::exp_flag("df2_tree", 1) != 0)
+                want = std::max(want, (int) basalt::core::exp_flag("df2_tree_nodes", 8));
+            solo_cap_ = std::clamp(want, basalt::kernels::kVerifySegMaxT, kSoloGraphCap);
+        }
     }
     if (!basalt::kernels::gdn_commit_lazy_none(commit_ctl_) ||
         cudaStreamCreateWithPriority(&lz_s_, cudaStreamNonBlocking, cs_prio) != cudaSuccess ||

@@ -66,6 +66,14 @@ void w8a8_head(const void* plane, int n_in, int n_out, const void* x_q8_1, int n
 /// row 0), read in place: the same kernel and bits as those rows of w8a8_head, at most 8 columns.
 void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_q8_1, int ncols,
                     float* y, void* stream);
+/// Exact two-stage bit-planed W8A8 head ([hi4 | lo4] in place + FP32 residual norms).
+bool w8a8_vhead_supported(int n_in) noexcept;
+std::size_t w8a8_vhead_scratch_bytes();
+void w8a8_vhead_pack(void* plane, int n_in, int n_out, float* r_norm, void* stream);
+void w8a8_vhead(const void* plane, const float* r_norm, int n_in, int n_out, const void* x_q8_1, int ncols,
+                const int* keep_d, void* scratch, float* y, void* stream);
+void w8a8_vhead_rows(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_q8_1, int ncols,
+                     float* y, void* stream);
 
 /// The 16-byte aligned `bytes` at w into L2 (bulk prefetches), as a kernel on the stream that lets the next kernel in
 /// at once and ends after the kernel before it.

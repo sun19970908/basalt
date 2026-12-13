@@ -72,6 +72,12 @@ __device__ __forceinline__ unsigned i8x2_to_bf16x2(unsigned w) {
     const __nv_bfloat162 p = __floats2bfloat162_rn((float) (int8_t) (w & 0xffu), (float) (int8_t) ((w >> 8) & 0xffu));
     return *reinterpret_cast<const unsigned*>(&p);
 }
+// two 4-bit hi4 nibbles (in low nibbles of bytes 0 and 1) centered at 16*hi - 120.5 as a BF16 pair
+__device__ __forceinline__ unsigned hi4x2_to_bf16x2(unsigned w) {
+    const __nv_bfloat162 p = __floats2bfloat162_rn((float) (w & 0xfu) * 16.0f - 120.5f,
+                                                   (float) ((w >> 8) & 0xfu) * 16.0f - 120.5f);
+    return *reinterpret_cast<const unsigned*>(&p);
+}
 
 struct Map {   // a chunk's column c -> its source row
     int first, block, per;
@@ -110,7 +116,7 @@ union alignas(16) Storage {
     Reduction<TileColumns, kBlockK> reduction;
 };
 
-template <int TileColumns, int kBlockK>
+template <int TileColumns, int kBlockK, int PlaneMode = 0>
 __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void topk_mma_kernel(
     const __nv_bfloat16* __restrict__ hidden, Map map, const uint8_t* __restrict__ weight_codes,
     const float* __restrict__ row_scales, const int32_t* __restrict__ row_ids, int valid_rows,
@@ -163,12 +169,41 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void t
         };
         const auto stage_codes = [&](int k_tile) {
             const int k_begin = k_tile * kBlockK;
-            constexpr int kChunks = kBlockRows * (kBlockK / 16);
-            for (int item = tid; item < kChunks; item += kThreads) {
-                const int local_row = item / (kBlockK / 16);
-                const int chunk = item - local_row * (kBlockK / 16);
-                const int row = max(head_row(row_ids, min(row_begin + local_row, valid_rows - 1)), 0);
-                cp_async_cg(&mainloop.codes[local_row][chunk * 16], weight_codes + (int64_t) row * kHidden + k_begin + chunk * 16);
+            if constexpr (PlaneMode == 1) {
+                constexpr int kRowChunks = kBlockK / 32;
+                constexpr int kChunks = kBlockRows * kRowChunks;
+                for (int item = tid; item < kChunks; item += kThreads) {
+                    const int local_row = item / kRowChunks;
+                    const int chunk = item - local_row * kRowChunks;
+                    const int row = max(head_row(row_ids, min(row_begin + local_row, valid_rows - 1)), 0);
+                    cp_async_cg(&mainloop.codes[local_row][chunk * 16],
+                                weight_codes + (int64_t) row * kHidden + (k_begin >> 1) + chunk * 16);
+                }
+            } else if constexpr (PlaneMode == 2 || PlaneMode == 3) {
+                // [hi4 (1024B) | mid2 (512B) | lo2 (512B)]: PlaneMode 3 skips lo2 (75% reads, 6-bit hi4+mid2)
+                constexpr int kHiC = kBlockK / 32;
+                constexpr int kQtrC = kBlockK / 64;
+                constexpr int kRowChunks = PlaneMode == 3 ? (kHiC + kQtrC) : (kBlockK / 16);
+                constexpr int kChunks = kBlockRows * kRowChunks;
+                for (int item = tid; item < kChunks; item += kThreads) {
+                    const int local_row = item / kRowChunks;
+                    const int chunk = item - local_row * kRowChunks;
+                    const int row = max(head_row(row_ids, min(row_begin + local_row, valid_rows - 1)), 0);
+                    int64_t off;
+                    if (chunk < kHiC) off = (k_begin >> 1) + chunk * 16;
+                    else if (chunk < kHiC + kQtrC) off = 1024 + (k_begin >> 2) + (chunk - kHiC) * 16;
+                    else off = 1536 + (k_begin >> 2) + (chunk - kHiC - kQtrC) * 16;
+                    cp_async_cg(&mainloop.codes[local_row][chunk * 16],
+                                weight_codes + (int64_t) row * kHidden + off);
+                }
+            } else {
+                constexpr int kChunks = kBlockRows * (kBlockK / 16);
+                for (int item = tid; item < kChunks; item += kThreads) {
+                    const int local_row = item / (kBlockK / 16);
+                    const int chunk = item - local_row * (kBlockK / 16);
+                    const int row = max(head_row(row_ids, min(row_begin + local_row, valid_rows - 1)), 0);
+                    cp_async_cg(&mainloop.codes[local_row][chunk * 16], weight_codes + (int64_t) row * kHidden + k_begin + chunk * 16);
+                }
             }
         };
         const auto decode_codes = [&]() {
@@ -177,12 +212,39 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void t
                 const int row = item / kChunksPerRow;
                 const int chunk = item - row * kChunksPerRow;
                 const int col = chunk * 8;
-                const uint2 packed = *reinterpret_cast<const uint2*>(&mainloop.codes[row][col]);
                 uint4 decoded;
-                decoded.x = i8x2_to_bf16x2(packed.x & 0xffffu);
-                decoded.y = i8x2_to_bf16x2(packed.x >> 16);
-                decoded.z = i8x2_to_bf16x2(packed.y & 0xffffu);
-                decoded.w = i8x2_to_bf16x2(packed.y >> 16);
+                if constexpr (PlaneMode == 1) {
+                    const uint32_t hw = *reinterpret_cast<const uint32_t*>(&mainloop.codes[row][chunk * 4]);
+                    const uint32_t w0 = hw & 0x0F0F0F0Fu;
+                    const uint32_t w1 = (hw >> 4) & 0x0F0F0F0Fu;
+                    decoded.x = hi4x2_to_bf16x2(w0 & 0xffffu);
+                    decoded.y = hi4x2_to_bf16x2(w0 >> 16);
+                    decoded.z = hi4x2_to_bf16x2(w1 & 0xffffu);
+                    decoded.w = hi4x2_to_bf16x2(w1 >> 16);
+                } else if constexpr (PlaneMode == 2 || PlaneMode == 3) {
+                    const uint32_t hw = *reinterpret_cast<const uint32_t*>(&mainloop.codes[row][chunk * 4]);
+                    const uint32_t mh = (uint32_t) *reinterpret_cast<const uint16_t*>(&mainloop.codes[row][(kBlockK >> 1) + chunk * 2]);
+                    auto up2 = [](uint32_t b) -> uint32_t { const uint32_t t = b | (b << 12); return (t | (t << 6)) & 0x03030303u; };
+                    uint32_t u0, u1;
+                    if constexpr (PlaneMode == 3) {
+                        u0 = (((hw & 0x0F0F0F0Fu) << 4) | (up2(mh & 0xffu) << 2) | 0x02020202u) ^ 0x80808080u;
+                        u1 = ((hw & 0xF0F0F0F0u) | (up2(mh >> 8) << 2) | 0x02020202u) ^ 0x80808080u;
+                    } else {
+                        const uint32_t lh = (uint32_t) *reinterpret_cast<const uint16_t*>(&mainloop.codes[row][(kBlockK >> 1) + (kBlockK >> 2) + chunk * 2]);
+                        u0 = (((hw & 0x0F0F0F0Fu) << 4) | (up2(mh & 0xffu) << 2) | up2(lh & 0xffu)) ^ 0x80808080u;
+                        u1 = ((hw & 0xF0F0F0F0u) | (up2(mh >> 8) << 2) | up2(lh >> 8)) ^ 0x80808080u;
+                    }
+                    decoded.x = i8x2_to_bf16x2(u0 & 0xffffu);
+                    decoded.y = i8x2_to_bf16x2(u0 >> 16);
+                    decoded.z = i8x2_to_bf16x2(u1 & 0xffffu);
+                    decoded.w = i8x2_to_bf16x2(u1 >> 16);
+                } else {
+                    const uint2 packed = *reinterpret_cast<const uint2*>(&mainloop.codes[row][col]);
+                    decoded.x = i8x2_to_bf16x2(packed.x & 0xffffu);
+                    decoded.y = i8x2_to_bf16x2(packed.x >> 16);
+                    decoded.z = i8x2_to_bf16x2(packed.y & 0xffffu);
+                    decoded.w = i8x2_to_bf16x2(packed.y >> 16);
+                }
                 *reinterpret_cast<uint4*>(&mainloop.weights[row][swizzle_xor_64(row, col)]) = decoded;
             }
         };
@@ -338,7 +400,7 @@ constexpr int kSlicedRows = 128, kSlicedTileRows = 16, kSlicedWarps = 8, kSliced
 constexpr int kSlicedBlockK = kSlicedWarps * kSlicedTileK;
 using PairSort = cub::WarpMergeSort<uint64_t, 1, 32>;
 
-template <int Capacity>
+template <int Capacity, int PlaneMode = 0>
 __global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const __nv_bfloat16* __restrict__ hidden, Map map,
                                                                          const uint8_t* __restrict__ weight_codes,
                                                                          const float* __restrict__ row_scales,
@@ -382,14 +444,44 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const
             }
         };
         const auto stage_codes = [&](int group_k0) {
-#pragma unroll
-            for (int row_item = 0; row_item < kRowsPerLoaderWarp; ++row_item) {
+            if constexpr (PlaneMode == 1) {
+                static_assert(kRowsPerLoaderWarp == 2 && kBlockK / 32 == 16);
+                const int row_item = lane >> 4;
+                const int chunk = lane & 15;
                 const int local_row = warp * kRowsPerLoaderWarp + row_item;
                 const int row = max(head_row(row_ids, row_begin + local_row), 0);
-                for (int chunk = lane; chunk < kBlockK / 16; chunk += 32) {
+                const int swizzled_chunk = chunk ^ (local_row & 7);
+                cp_async_cg(&code_shared[local_row][swizzled_chunk * 16],
+                            weight_codes + (int64_t) row * kHidden + (group_k0 >> 1) + chunk * 16);
+            } else if constexpr (PlaneMode == 2 || PlaneMode == 3) {
+                static_assert(kBlockK == 512);
+                // chunks 0..15: hi4 (256B), chunks 16..23: mid2 (128B), chunks 24..31: lo2 (128B, skipped in PlaneMode 3)
+#pragma unroll
+                for (int row_item = 0; row_item < kRowsPerLoaderWarp; ++row_item) {
+                    const int local_row = warp * kRowsPerLoaderWarp + row_item;
+                    const int row = max(head_row(row_ids, row_begin + local_row), 0);
+                    const int chunk = lane;
+                    if constexpr (PlaneMode == 3) {
+                        if (chunk >= 24) continue;
+                    }
                     const int swizzled_chunk = chunk ^ (local_row & 7);
+                    int64_t off;
+                    if (chunk < 16) off = (group_k0 >> 1) + chunk * 16;
+                    else if (chunk < 24) off = 1024 + (group_k0 >> 2) + (chunk - 16) * 16;
+                    else off = 1536 + (group_k0 >> 2) + (chunk - 24) * 16;
                     cp_async_cg(&code_shared[local_row][swizzled_chunk * 16],
-                                weight_codes + (int64_t) row * kHidden + group_k0 + chunk * 16);
+                                weight_codes + (int64_t) row * kHidden + off);
+                }
+            } else {
+#pragma unroll
+                for (int row_item = 0; row_item < kRowsPerLoaderWarp; ++row_item) {
+                    const int local_row = warp * kRowsPerLoaderWarp + row_item;
+                    const int row = max(head_row(row_ids, row_begin + local_row), 0);
+                    for (int chunk = lane; chunk < kBlockK / 16; chunk += 32) {
+                        const int swizzled_chunk = chunk ^ (local_row & 7);
+                        cp_async_cg(&code_shared[local_row][swizzled_chunk * 16],
+                                    weight_codes + (int64_t) row * kHidden + group_k0 + chunk * 16);
+                    }
                 }
             }
         };
@@ -405,15 +497,48 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const
 #pragma unroll
             for (int k_step = 0; k_step < kTileK / 16; ++k_step) {
                 const int code_col = k_step * 16 + lid * 2;
-                const auto load_pair = [&](int local_row, int col) {
-                    const int chunk = (warp_k0 + col) >> 4;
-                    const int offset = (chunk ^ (local_row & 7)) * 16 + (col & 15);
-                    return (unsigned) *reinterpret_cast<const uint16_t*>(&code_shared[local_row][offset]);
+                const auto load_bf16_pair = [&](int local_row, int col) -> unsigned {
+                    if constexpr (PlaneMode == 1) {
+                        const int gcol = warp_k0 + col;
+                        const int bcol = ((gcol >> 3) << 2) + (col & 3);
+                        const int chunk = bcol >> 4;
+                        const int offset = (chunk ^ (local_row & 7)) * 16 + (bcol & 15);
+                        const unsigned p = (unsigned) *reinterpret_cast<const uint16_t*>(&code_shared[local_row][offset]);
+                        const int sh = col & 4;
+                        return hi4x2_to_bf16x2(((p >> sh) & 0xfu) | (((p >> (8 + sh)) & 0xfu) << 8));
+                    } else if constexpr (PlaneMode == 2 || PlaneMode == 3) {
+                        const int gcol = warp_k0 + col;
+                        const int bcol = ((gcol >> 3) << 2) + (col & 3);
+                        const int c16 = bcol >> 4;
+                        const int off_h = (c16 ^ (local_row & 7)) * 16 + (bcol & 15);
+                        const unsigned hp = (unsigned) *reinterpret_cast<const uint16_t*>(&code_shared[local_row][off_h]);
+                        const int sh = col & 4;
+                        const int qbyte = ((gcol >> 3) << 1) + ((col >> 2) & 1);
+                        const int qchunk = qbyte >> 4;
+                        const int off_m = ((16 + qchunk) ^ (local_row & 7)) * 16 + (qbyte & 15);
+                        const unsigned mb = code_shared[local_row][off_m];
+                        const int bsh = (col & 3) * 2;
+                        unsigned b0, b1;
+                        if constexpr (PlaneMode == 3) {
+                            b0 = ((((hp >> sh) & 0xfu) << 4) | (((mb >> bsh) & 3u) << 2) | 2u) ^ 0x80u;
+                            b1 = ((((hp >> (8 + sh)) & 0xfu) << 4) | (((mb >> (bsh + 2)) & 3u) << 2) | 2u) ^ 0x80u;
+                        } else {
+                            const int off_l = ((24 + qchunk) ^ (local_row & 7)) * 16 + (qbyte & 15);
+                            const unsigned lb = code_shared[local_row][off_l];
+                            b0 = ((((hp >> sh) & 0xfu) << 4) | (((mb >> bsh) & 3u) << 2) | ((lb >> bsh) & 3u)) ^ 0x80u;
+                            b1 = ((((hp >> (8 + sh)) & 0xfu) << 4) | (((mb >> (bsh + 2)) & 3u) << 2) | ((lb >> (bsh + 2)) & 3u)) ^ 0x80u;
+                        }
+                        return i8x2_to_bf16x2(b0 | (b1 << 8));
+                    } else {
+                        const int chunk = (warp_k0 + col) >> 4;
+                        const int offset = (chunk ^ (local_row & 7)) * 16 + (col & 15);
+                        return i8x2_to_bf16x2((unsigned) *reinterpret_cast<const uint16_t*>(&code_shared[local_row][offset]));
+                    }
                 };
-                const unsigned a0 = i8x2_to_bf16x2(load_pair(gid, code_col));
-                const unsigned a1 = i8x2_to_bf16x2(load_pair(gid + 8, code_col));
-                const unsigned a2 = i8x2_to_bf16x2(load_pair(gid, code_col + 8));
-                const unsigned a3 = i8x2_to_bf16x2(load_pair(gid + 8, code_col + 8));
+                const unsigned a0 = load_bf16_pair(gid, code_col);
+                const unsigned a1 = load_bf16_pair(gid + 8, code_col);
+                const unsigned a2 = load_bf16_pair(gid, code_col + 8);
+                const unsigned a3 = load_bf16_pair(gid + 8, code_col + 8);
 #pragma unroll
                 for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
                     unsigned b0, b1;
@@ -506,12 +631,20 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const
     }
 }
 
-template <int Capacity>
-void launch_sliced(const uint16_t* x, Map map, int columns, const int8_t* codes, const float* scales, const int32_t* ids,
-                   int rows, uint64_t* partial, int producers, cudaStream_t s) {
-    launch_pdl(topk_sliced_kernel<Capacity>, dim3((unsigned) producers), dim3(kSlicedWarps * 32), 0, s,
+template <int Capacity, int PlaneMode>
+void launch_sliced_m(const uint16_t* x, Map map, int columns, const int8_t* codes, const float* scales, const int32_t* ids,
+                     int rows, uint64_t* partial, int producers, cudaStream_t s) {
+    launch_pdl(topk_sliced_kernel<Capacity, PlaneMode>, dim3((unsigned) producers), dim3(kSlicedWarps * 32), 0, s,
                reinterpret_cast<const __nv_bfloat16*>(x), map, reinterpret_cast<const uint8_t*>(codes), scales, ids, rows,
                partial, producers, columns);
+}
+template <int Capacity>
+void launch_sliced(const uint16_t* x, Map map, int columns, const int8_t* codes, const float* scales, const int32_t* ids,
+                   int rows, uint64_t* partial, int producers, int plane_mode, cudaStream_t s) {
+    if (plane_mode == 1) launch_sliced_m<Capacity, 1>(x, map, columns, codes, scales, ids, rows, partial, producers, s);
+    else if (plane_mode == 2) launch_sliced_m<Capacity, 2>(x, map, columns, codes, scales, ids, rows, partial, producers, s);
+    else if (plane_mode == 3) launch_sliced_m<Capacity, 3>(x, map, columns, codes, scales, ids, rows, partial, producers, s);
+    else launch_sliced_m<Capacity, 0>(x, map, columns, codes, scales, ids, rows, partial, producers, s);
 }
 
 struct Groups {
@@ -529,19 +662,27 @@ Groups groups_for(int64_t rows, int columns) {
     return g;
 }
 
-template <int TileColumns, int kBlockK>
-void launch_mma(const uint16_t* x, Map map, int columns, const int8_t* codes, const float* scales, const int32_t* ids,
-                int rows, uint64_t* partial, int producers, cudaStream_t s) {
+template <int TileColumns, int kBlockK, int PlaneMode>
+void launch_mma_m(const uint16_t* x, Map map, int columns, const int8_t* codes, const float* scales, const int32_t* ids,
+                  int rows, uint64_t* partial, int producers, cudaStream_t s) {
     constexpr int smem = (int) sizeof(Storage<TileColumns, kBlockK>);
     static bool attr = false;
     if (!attr) {
-        cudaFuncSetAttribute(topk_mma_kernel<TileColumns, kBlockK>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        cudaFuncSetAttribute(topk_mma_kernel<TileColumns, kBlockK, PlaneMode>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
         attr = true;
     }
     const dim3 grid((unsigned) producers, (unsigned) ((columns + TileColumns - 1) / TileColumns));
-    topk_mma_kernel<TileColumns, kBlockK><<<grid, Schedule<TileColumns, kBlockK>::kThreads, smem, s>>>(
+    topk_mma_kernel<TileColumns, kBlockK, PlaneMode><<<grid, Schedule<TileColumns, kBlockK>::kThreads, smem, s>>>(
         reinterpret_cast<const __nv_bfloat16*>(x), map, reinterpret_cast<const uint8_t*>(codes), scales, ids, rows, partial,
         producers, columns);
+}
+template <int TileColumns, int kBlockK>
+void launch_mma(const uint16_t* x, Map map, int columns, const int8_t* codes, const float* scales, const int32_t* ids,
+                int rows, uint64_t* partial, int producers, int plane_mode, cudaStream_t s) {
+    if (plane_mode == 1) launch_mma_m<TileColumns, kBlockK, 1>(x, map, columns, codes, scales, ids, rows, partial, producers, s);
+    else if (plane_mode == 2) launch_mma_m<TileColumns, kBlockK, 2>(x, map, columns, codes, scales, ids, rows, partial, producers, s);
+    else if (plane_mode == 3) launch_mma_m<TileColumns, kBlockK, 3>(x, map, columns, codes, scales, ids, rows, partial, producers, s);
+    else launch_mma_m<TileColumns, kBlockK, 0>(x, map, columns, codes, scales, ids, rows, partial, producers, s);
 }
 
 }  // namespace
@@ -553,7 +694,8 @@ size_t scratch_bytes(int64_t rows, int max_columns) {
 }
 
 void run(const uint16_t* x, int columns, int block, int per, const int8_t* codes, const float* row_scales,
-         const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream) {
+         const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream,
+         int plane_mode) {
     const cudaStream_t s = (cudaStream_t) stream;
     for (int first = 0; first < columns; first += kMaxChunk) {
         const int n = columns - first < kMaxChunk ? columns - first : kMaxChunk;
@@ -563,14 +705,14 @@ void run(const uint16_t* x, int columns, int block, int per, const int8_t* codes
         uint64_t* secondary = merged + (size_t) g.merge * n * kTop;
         const Map map{first, block, per};
         if (sliced(rows, n)) {
-            if (n <= 8) launch_sliced<8>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s);
-            else if (n <= 16) launch_sliced<16>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s);
-            else launch_sliced<24>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s);
-        } else if (n <= 32) launch_mma<32, 128>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s);
-        else if (n <= 64) launch_mma<64, 128>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s);
-        else if (n <= 96) launch_mma<96, 64>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s);
-        else if (n <= 112) launch_mma<112, 64>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s);
-        else launch_mma<128, 64>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, s);
+            if (n <= 8) launch_sliced<8>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, plane_mode, s);
+            else if (n <= 16) launch_sliced<16>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, plane_mode, s);
+            else launch_sliced<24>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, plane_mode, s);
+        } else if (n <= 32) launch_mma<32, 128>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, plane_mode, s);
+        else if (n <= 64) launch_mma<64, 128>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, plane_mode, s);
+        else if (n <= 96) launch_mma<96, 64>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, plane_mode, s);
+        else if (n <= 112) launch_mma<112, 64>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, plane_mode, s);
+        else launch_mma<128, 64>(x, map, n, codes, row_scales, row_ids, (int) rows, partial, g.producer, plane_mode, s);
         const uint64_t* final_input = partial;
         int final_groups = g.producer;
         if (g.producer > kMergeFanIn) {

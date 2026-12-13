@@ -56,7 +56,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     };
     // the groups on tensor cores (kernels/moe_ffn.hpp; tile_type): every entry's bits are its own at any window size
     // or company (expert_tile.cuh), so the same entry gives the same row on every path below
-    const int tty = v_.tile_type(l);
+    const int tty = layer_tile_type(l);
     auto tiles = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, const int32_t* gd,
                      const int32_t* gt, float* dst_buf) {
         const auto& f = lay.fmt[(size_t) l];
@@ -128,9 +128,9 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             cudaEventRecord(v_.lz_join_, v_.lz_s_);
             lz_open = true;
         }
-        if (tty != 0) {   // MXFP8: CUDA0's groups (P->counts[0]) on the tiles, from the layer input's float rows
+        if (tty != 0) {   // CUDA0's groups (P->counts[0]) on the tensor-core tiles, from the layer input's float rows
             v_.landed_glue_ = false;
-            PdlScope ps(false);
+            PdlScope ps(pdl, true);
             tiles(P->ptr, P->start, P->counts, P->dst, P->tok, parts_out);
         } else if (glue_on) {
             DmGlueArgs ga;

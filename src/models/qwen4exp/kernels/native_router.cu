@@ -106,6 +106,7 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
     if (threadIdx.y != 0) return;
     route_row<REG, KT, NORM>(logits + (size_t) blockIdx.x * (REG * 32), ids + (size_t) blockIdx.x * KT,
                              weights + (size_t) blockIdx.x * KT, threadIdx.x);
+    pdl_launch_dependents();
 }
 // The window's rows routed by the warps of one block (warp w takes rows w, w + 32, ...), then the block plans them
 // (resident_plan's kernel, the same plan): one launch where there were two

@@ -1,3 +1,4 @@
+#include "basalt/core/diag.hpp"
 // src/models/qwen4exp/serve/verify.cpp - verify operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -241,6 +242,10 @@ int QfnEngine::capture_windows() {
         return 1;
     }
     S = o.spec;
+    if (df_on && !o.reproducible && S >= 8 && ver.solo_max_t() > S && basalt::core::exp_flag("df2_chain", 0) != 0)
+        S = std::min(ver.solo_max_t(), std::max(S, (int) basalt::core::exp_flag("df2_max_s", 15)));
+    if (df_on && S >= 8 && ver.solo_max_t() > S && basalt::core::exp_flag("df2_tree", 0) != 0)
+        S = std::min(ver.solo_max_t(), std::max(S, (int) basalt::core::exp_flag("df2_tree_nodes", 8)));
     S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
     if (mtp_on && (pipe_want || S_mtp < S)) mtp.set_max_drafts((pipe_on ? basalt::core::kMtpChainMax : S_mtp) - 1);
     if (dm_on) {   // one MTP draft per round, its pre-head hidden captured for the block: in the graphs before prewarm

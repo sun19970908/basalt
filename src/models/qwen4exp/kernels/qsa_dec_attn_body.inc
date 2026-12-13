@@ -101,6 +101,7 @@ struct AttnArgs {
     int chunk = CHUNK;         // cells per partial: CHUNK, or 0 for the draft kernel's (draft_tpc of the width)
     long long stride;          // scratch floats per query
     float scale;
+    const uint32_t* tree_mask = nullptr;
     float* scratch;
     float* attn;
     const float* q_full;       // non-null: the gated output too
@@ -184,8 +185,15 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
     if (t < CHUNK) {
         long long r = -1;
         if (t < n_here) {
-            const long long page = (long long) pools.page_table[cell / a.page_size];
-            if (page >= 0) r = (page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size);
+            bool vis = true;
+            if (a.tree_mask != nullptr) {
+                const int p0 = __ldg(a.steps + kStepPos);
+                if (cell >= p0) vis = ((__ldg(a.tree_mask + qi) >> (cell - p0)) & 1u) != 0u;
+            }
+            if (vis) {
+                const long long page = (long long) pools.page_table[cell / a.page_size];
+                if (page >= 0) r = (page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size);
+            }
         }
         sm.row[t] = r;
     }
@@ -510,8 +518,15 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
         int r = -1;
         if (i < n_here) {
             const int cell = ids[c0 + i];
-            const long long page = (long long) pools.page_table[cell / a.page_size];
-            if (page >= 0) r = (int) ((page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size));
+            bool vis = true;
+            if (a.tree_mask != nullptr) {
+                const int p0 = __ldg(a.steps + kStepPos);
+                if (cell >= p0) vis = ((__ldg(a.tree_mask + qi) >> (cell - p0)) & 1u) != 0u;
+            }
+            if (vis) {
+                const long long page = (long long) pools.page_table[cell / a.page_size];
+                if (page >= 0) r = (int) ((page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size));
+            }
         }
         sm.row[i] = r;
     }
@@ -961,8 +976,21 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
                 for (int j = 0; j < 4; ++j) sc[j] = (sq[0][j] + sq[1][j]) + (sq[2][j] + sq[3][j]);
                 // sc: entries (w*16 + gid, w*16 + gid + 8) x heads (2 lid, 2 lid + 1)
                 const int eb = e0 + i * VT + w * 16 + gid;
-                const bool v0 = eb < n_ids && sm.row[i * VT + w * 16 + gid] >= 0;
-                const bool v1 = eb + 8 < n_ids && sm.row[i * VT + w * 16 + gid + 8] >= 0;
+                bool m0 = true, m1 = true;
+                if (a.tree_mask != nullptr) {
+                    const uint32_t tm = __ldg(a.tree_mask + row);
+                    const int p0 = __ldg(a.steps + kStepPos);
+                    if (eb < n_ids) {
+                        const int c0_v = all_prefix ? eb : __ldg(ids + eb);
+                        if (c0_v >= p0) m0 = ((tm >> (c0_v - p0)) & 1u) != 0u;
+                    }
+                    if (eb + 8 < n_ids) {
+                        const int c1_v = all_prefix ? (eb + 8) : __ldg(ids + eb + 8);
+                        if (c1_v >= p0) m1 = ((tm >> (c1_v - p0)) & 1u) != 0u;
+                    }
+                }
+                const bool v0 = eb < n_ids && sm.row[i * VT + w * 16 + gid] >= 0 && m0;
+                const bool v1 = eb + 8 < n_ids && sm.row[i * VT + w * 16 + gid + 8] >= 0 && m1;
                 const float x0 = v0 ? sc[0] * SL2 : NEG, x1 = v0 ? sc[1] * SL2 : NEG;
                 const float x2 = v1 ? sc[2] * SL2 : NEG, x3 = v1 ? sc[3] * SL2 : NEG;
                 float mx0 = fmaxf(x0, x2), mx1 = fmaxf(x1, x3);
@@ -1194,7 +1222,7 @@ bool qsa_dec_attn_supported(const QsaAttnPools& pools, const QsaShapes& s) {
 
 void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                   const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream, const float* q_full,
-                  float* attn_gated, void* xq, void* merge_after, bool rotate_out) {
+                  float* attn_gated, void* xq, void* merge_after, bool rotate_out, const uint32_t* tree_mask) {
     if (n_q <= 0) return;
     if (!Q4_NS::qsa_dec_attn_supported(pools, s) || cap <= 0 || !scratch || !ids || !steps || n_q > 65535) {
         basalt::log::error("basalt", "qsa_dec_attn: unsupported geometry, pools or buffers");
@@ -1213,6 +1241,7 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
     cudaStream_t st = (cudaStream_t) stream;
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
     a.rot = rotate_out;
+    a.tree_mask = tree_mask;
     const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     if (mode == 6) {   // NVFP4 stores rotated keys; the merge un-turns when the caller asks (rotate_out)
         constexpr size_t bytes = sizeof(ChunkSmem<6>);

@@ -42,10 +42,10 @@ void Verifier::pick_ple_dev() {
     if (ple_dev_ == nullptr) basalt::log::warn("basalt ple", "device gather off: %s", why.c_str());
 }
 
-bool Verifier::capture(int T, std::string& err) {
+bool Verifier::capture(int T, std::string& err, bool tree) {
     pick_ple_dev();
-    cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[T] : exec_[T];
-    bool& stale_t = ar_off_ ? stale_nr_[T] : stale_[T];
+    cudaGraphExec_t& exec_t = tree ? (ar_off_ ? exec_nr_tree_[T] : exec_tree_[T]) : (ar_off_ ? exec_nr_[T] : exec_[T]);
+    bool& stale_t = tree ? (ar_off_ ? stale_nr_tree_[T] : stale_tree_[T]) : (ar_off_ ? stale_nr_[T] : stale_[T]);
     if (exec_t != nullptr && !stale_t) return true;
     const bool pdl_try = basalt::kernels::pdl_requested() && !pdl_off_;
     // a window that does not capture or instantiate with programmatic dependent launch is captured again without it
@@ -57,7 +57,7 @@ bool Verifier::capture(int T, std::string& err) {
         if (exec_t != nullptr) cudaGraphExecDestroy(exec_t);
         exec_t = nullptr;
         stale_t = false;
-        return capture(T, err);
+        return capture(T, err, tree);
     };
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
@@ -65,8 +65,10 @@ bool Verifier::capture(int T, std::string& err) {
     }
     std::string rerr;
     pdl_rec_ = pdl_try;
+    tree_rec_ = tree;
     basalt::kernels::pdl_count() = 0;
     const bool ok = record_window(T, cs_, rerr);
+    tree_rec_ = false;
     pdl_rec_ = false;
     const long pdl_n = basalt::kernels::pdl_count();
     cudaGraph_t graph = nullptr;

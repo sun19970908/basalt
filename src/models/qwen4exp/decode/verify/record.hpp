@@ -1,3 +1,4 @@
+#include "basalt/core/diag.hpp"
 #pragma once
 
 #include "basalt/models/qwen4exp/shape.hpp"
@@ -34,6 +35,11 @@ struct Verifier::WindowRecorder {
         if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (l * kProfPer + i), cs);
     }
     bool lazy_layer(int64_t l) const { return lazy && l < v_.le_ && gdn_idx[(size_t) l] > gdn_first; }
+    int layer_tile_type(int64_t l) const {
+        const int tty = v_.tile_type(l);
+        if (tty == 40 && dm && !v_.ar_on() && T < (int) basalt::core::exp_flag("moe_tma_min_t", 1)) return 0;
+        return tty;
+    }
 
     Verifier& v_;
     int T;

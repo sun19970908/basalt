@@ -4,6 +4,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
@@ -21,6 +22,7 @@
 namespace basalt::core {
 
 NativeHead::~NativeHead() {
+    if (i8_rnorm_) cudaFree(i8_rnorm_);
     if (i8_) cudaFree(i8_);
     if (vproxy_) cudaFree(vproxy_);
     if (scratch_) cudaFree(scratch_);
@@ -36,6 +38,8 @@ bool NativeHead::plan_bytes(const std::vector<std::string>& shards, const ModelF
             return false;
         }
         out = basalt::kernels::w8a8_plane_bytes((long long) n->u64(), (int) in->u64());
+        if (basalt::core::exp_flag("head_i8_vhead", 1) != 0 && basalt::kernels::w8a8_vhead_supported((int) in->u64()))
+            out += n->u64() * sizeof(float);
         return true;
     }
     try {
@@ -123,6 +127,10 @@ bool NativeHead::load(const std::vector<std::string>& shards, const ModelFile& m
 }
 
 bool NativeHead::planes_planned() const { return loaded() && type_ == 8 && basalt::kernels::q80p_supported(n_in_, 1); }
+bool NativeHead::i8_planed_planned() const {
+    return loaded() && i8_ != nullptr && basalt::core::exp_flag("head_i8_vhead", 1) != 0 &&
+           basalt::kernels::w8a8_vhead_supported(n_in_);
+}
 
 bool NativeHead::load_i8(const ModelFile& mf, int64_t n_in, int64_t n_out, LoadPlan& reads, std::string& err) {
     const Json* rec = mf.meta().get("head_i8");
@@ -161,6 +169,12 @@ bool NativeHead::load_i8(const ModelFile& mf, int64_t n_in, int64_t n_out, LoadP
     sc.dev = static_cast<uint8_t*>(p) + ((codes + 15) & ~15ull);
     reads.add(sc);
     i8_ = p;
+    if (i8_planed_planned()) {
+        if (cudaMalloc(&i8_rnorm_, 2 * (size_t) n_out_ * sizeof(float)) != cudaSuccess) {
+            i8_rnorm_ = nullptr;
+            cudaGetLastError();
+        }
+    }
     return true;
 }
 
@@ -174,6 +188,14 @@ bool NativeHead::finish(std::string& err) {
             return false;
         }
         planes_ = true;
+    }
+    if (i8_planed_planned() && i8_rnorm_ != nullptr) {
+        basalt::kernels::w8a8_vhead_pack(i8_, n_in_, n_out_, static_cast<float*>(i8_rnorm_), nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            err = "native head: the int8 bit planes failed";
+            return false;
+        }
+        i8_planed_ = true;
     }
     if (vproxy_ != nullptr) {   // packed once from the landed rows
         basalt::kernels::q6k_vproxy_pack(weights_, n_in_, n_out_, vproxy_, nullptr);
@@ -194,7 +216,10 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
     try {
         if (i8_ != nullptr) {   // W8A8 on the int8 rows (the activations rounded once, from the floats)
             basalt::kernels::w8a8_quantize(mixed, scratch_, n_in_, 1, stream);
-            basalt::kernels::w8a8_head(i8_, n_in_, n_out_, scratch_, 1, logits, stream);
+            if (i8_planed_)
+                basalt::kernels::w8a8_vhead(i8_, nullptr, n_in_, n_out_, scratch_, 1, nullptr, nullptr, logits, stream);
+            else
+                basalt::kernels::w8a8_head(i8_, n_in_, n_out_, scratch_, 1, logits, stream);
         } else if (type_ == 13) {
             basalt::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
         } else if (planes_) {

@@ -49,6 +49,10 @@ public:
     /// The pack's row-scaled int8 head for the W8A8 verify head (prefill/i8_gemm.hpp's plane): codes [n_out][n_in]
     /// then FP32 row scales; null without the pack's head_i8 section.
     const void* i8() const { return i8_; }
+    /// Exact two-stage bit-planed int8 head ([hi4 | lo4] in place) + per-row residual norms.
+    bool i8_planed() const { return i8_planed_; }
+    bool i8_planed_planned() const;
+    const float* i8_rnorm() const { return static_cast<const float*>(i8_rnorm_); }
 
 private:
     bool load_i8(const ModelFile& mf, int64_t n_in, int64_t n_out, LoadPlan& reads, std::string& err);
@@ -60,6 +64,8 @@ private:
     int type_ = -1;
     bool planes_ = false;
     void* i8_ = nullptr;
+    void* i8_rnorm_ = nullptr;
+    bool i8_planed_ = false;
 };
 
 /// `token_embd.weight` in its GGUF form (the IQ model files), in mapped pinned host memory: a row

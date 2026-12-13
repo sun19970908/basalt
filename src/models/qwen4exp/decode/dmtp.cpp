@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
 
 #include "basalt/core/loader.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/dense_ops.hpp"
@@ -970,8 +971,10 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
         const float* rows = debug_hidden();
         wg::pack(rows, N, N, Dn, act_, s);
         if (topk_scr_ != nullptr) {
+            const int pm = (head_ != nullptr && head_->i8_planed())
+                               ? (basalt::core::exp_flag("df2_head_hi4", 0) != 0 ? 1 : 2) : 0;
             kernels::head_topk::run(static_cast<const uint16_t*>(act_), Dn, Dn, Dn, i8_codes_, i8_scales_, nullptr,
-                                    n_vocab_, lp_, kernels::kLogprobStride, topk_scr_, s);
+                                    n_vocab_, lp_, kernels::kLogprobStride, topk_scr_, s, pm);
         } else {
             kernels::native_quantize_q8_1(rows, hq_, (int) N, Dn, s);
             if (screen_ != nullptr) {

@@ -613,7 +613,7 @@ private:
     std::vector<std::vector<float>> slot_bias_;   ///< (turns) each slot's logit bias, empty: none
     int bias_bound_ = -1;                         ///< the slot whose bias the verifier holds, -1: none set
     bool bias_any_ = false;                       ///< some slot has had a bias
-    int32_t solo_out[basalt::kernels::kVerifySegMaxT] = {};
+    int32_t solo_out[basalt::kernels::kDecMaxT] = {};
     int solo_rows_ = 0, solo_T_ = 0;
     int64_t solo_pos_ = 0;
     int32_t solo_draft_[basalt::core::kMtpChainMax + 16] = {};
@@ -626,6 +626,9 @@ private:
     int64_t solo_drawn_pos_ = -1;
     int32_t solo_drawn_anchor_ = -1;
     int solo_drawn_n_ = 0;
+    basalt::kernels::DraftTree solo_tree_{};
+    bool solo_has_tree_ = false;
+    bool solo_was_tree_ = false;
     basalt::core::DraftCumAdapt solo_cum_{draft_table()};
     // --exp mtp_rule=1: the cost-aware draft rule (DraftRule) for the solo windows' chains and windows
     bool solo_rule_on_ = false;

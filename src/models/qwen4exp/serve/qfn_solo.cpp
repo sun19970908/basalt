@@ -109,10 +109,12 @@ void QfnEngine::solo_leave(std::string& e) {
     solo_bound_ = nullptr;
     solo_b_ = -1;
     solo_drawn_n_ = 0;
+    solo_has_tree_ = false;
+    solo_was_tree_ = false;
 }
 
 Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
-    constexpr int MR = basalt::kernels::kVerifySegMaxT;
+    const int MR = ver.solo_max_t();
     std::string e;
     if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
@@ -157,15 +159,53 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     if (!sp.greedy && basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab) > basalt::kernels::kSamplerNarrowMax &&
         (!ver.reserve_wide_sampler(e) || (pipe_on && !ver_b.reserve_wide_sampler(e))))
         return {Status::Error, e};
+    const auto* active_ss = solo_bound_ != nullptr ? solo_bound_ : &ss;
+    const auto& qst = active_ss->qsa_states[active_ss->qsa_primary()];
+    const auto qs_shapes = basalt::kernels::qsa_real_shapes();
+    const int64_t qsa_exact_bound = qs_shapes.idx_top_k + qs_shapes.idx_block - 1;
+    const bool qsa_tree_ok = !pipe_on && qst.kv_mode == 0 && !qst.kv_hybrid && !qst.kv_k8v5 &&
+                             r.pos + r.n_tokens <= qsa_exact_bound;
+    bool use_tree = solo_has_tree_ && qsa_tree_ok && r.tree_accepted != nullptr && r.logits == nullptr &&
+                    r.n_tokens >= 2 && r.n_tokens <= solo_tree_.n_nodes;
+    if (use_tree) {
+        for (int i = 0; i < r.n_tokens; ++i)
+            if (r.tokens[i] != solo_tree_.tokens[i]) { use_tree = false; break; }
+    }
+    solo_has_tree_ = false;
+    const bool check_tree = !use_tree && qsa_tree_ok && r.tree_accepted != nullptr && r.logits == nullptr &&
+                            r.n_tokens >= 2 && basalt::core::exp_flag("q4_tree_check", 0) != 0;
+    basalt::kernels::DraftTree run_tree_buf{};
+    if (use_tree) {
+        run_tree_buf = solo_tree_;
+    } else if (check_tree) {
+        run_tree_buf.n_nodes = r.n_tokens;
+        for (int t = 0; t < r.n_tokens; ++t) {
+            run_tree_buf.tokens[t] = r.tokens[t];
+            run_tree_buf.parent[t] = t - 1;
+            run_tree_buf.depth[t] = t;
+            run_tree_buf.mask[t] = t == 31 ? ~0u : (1u << (t + 1)) - 1u;
+        }
+        use_tree = true;
+    }
     // the penalty histories: one row of hist_n per window row, -1 in front
     const int hn = r.history != nullptr ? r.history_len : 0;
     if (hn > 0) {
         const int rows = r.n_tokens;
         const bool async_ok = hist_pin != nullptr && last_st == nullptr;
         int32_t* dst_h = async_ok ? hist_pin : hist_stage.data();
-        for (int j = 0; j < rows; ++j) {
-            int32_t* row = dst_h + (size_t) j * (size_t) hn;
-            std::copy(r.history + (size_t) j * hn, r.history + (size_t) (j + 1) * hn, row);
+        if (use_tree) {
+            std::copy(r.history, r.history + hn, dst_h);
+            for (int j = 1; j < rows; ++j) {
+                const int32_t* par = dst_h + (size_t) run_tree_buf.parent[j] * (size_t) hn;
+                int32_t* row = dst_h + (size_t) j * (size_t) hn;
+                std::copy(par + 1, par + hn, row);
+                row[hn - 1] = run_tree_buf.tokens[j];
+            }
+        } else {
+            for (int j = 0; j < rows; ++j) {
+                int32_t* row = dst_h + (size_t) j * (size_t) hn;
+                std::copy(r.history + (size_t) j * hn, r.history + (size_t) (j + 1) * hn, row);
+            }
         }
         const size_t bytes = (size_t) rows * (size_t) hn * sizeof(int32_t);
         const basalt::core::OnDevice on_h(hist_dev);
@@ -195,7 +235,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     // not with rotated K/V, whose window then never gets past its first layer
     solo_early_ = false;
     solo_early_err_.clear();
-    if (((df_on && !df_early_off) || dm_on) && ver.df_taps_event() != nullptr && !basalt::core::qsa_kv_rotated()) {
+    if (!use_tree && ((df_on && !df_early_off) || dm_on) && ver.df_taps_event() != nullptr && !basalt::core::qsa_kv_rotated()) {
         const int sess = solo_b_ >= 0 ? solo_b_ : 0, n = r.n_tokens;
         const int64_t pos = r.pos;
         ver.set_taps_hook([this, sess, n, pos] {
@@ -205,7 +245,10 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
                 solo_early_err_ = df_on ? "dflash2: the early commit failed" : "dmtp: the early commit failed";
         });
     }
-    const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
+    int tree_acc = -1;
+    const bool ran = use_tree
+                         ? ver.run_tree(r.n_tokens, run_tree_buf, r.pos, win_pool_fn, win_pool_user, solo_out, tree_acc, e)
+                         : ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
     ver.set_taps_hook(nullptr);
     if (!ran || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
@@ -216,9 +259,17 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     solo_T_ = r.n_tokens;
     solo_pos_ = r.pos;
     solo_own_ = r.drawn_drafts;
-    if (r.row_tokens != nullptr) std::copy(solo_out, solo_out + r.n_tokens, r.row_tokens);
-    if (r.next_token != nullptr) *r.next_token = solo_out[r.n_tokens - 1];
-    if (r.logits != nullptr && !ver.copy_logits(r.n_tokens - 1, r.logits)) return {Status::Error, "qwen4exp: the logits read failed"};
+    solo_was_tree_ = use_tree;
+    if (use_tree) {
+        *r.tree_accepted = tree_acc;
+        const int L = tree_acc + 1;
+        if (r.row_tokens != nullptr) std::copy(solo_out, solo_out + L, r.row_tokens);
+        if (r.next_token != nullptr) *r.next_token = solo_out[tree_acc];
+    } else {
+        if (r.row_tokens != nullptr) std::copy(solo_out, solo_out + r.n_tokens, r.row_tokens);
+        if (r.next_token != nullptr) *r.next_token = solo_out[r.n_tokens - 1];
+        if (r.logits != nullptr && !ver.copy_logits(r.n_tokens - 1, r.logits)) return {Status::Error, "qwen4exp: the logits read failed"};
+    }
     return {};
 }
 
@@ -227,7 +278,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
 Result QfnEngine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
-    if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
+    if (solo_T_ > 1 && solo_own_ && !solo_was_tree_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
     if (solo_rule_on_) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
     if (solo_rule_on_ && solo_rule_.use_top1 && solo_T_ == 1) {   // a window without drafts: the target's confidence
         float lp[basalt::kernels::kLogprobStride];
@@ -308,6 +359,7 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
     const int sess = solo_b_ >= 0 ? solo_b_ : 0;
     const cudaStream_t s = ver.stream();
     solo_drawn_n_ = 0;
+    solo_has_tree_ = false;
     const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
     basalt::kernels::CandidateDraw draw{};
     const basalt::kernels::CandidateDraw* draw_ptr = nullptr;
@@ -317,7 +369,11 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
         draw.pos0 = pos;
         draw_ptr = &draw;
     }
-    if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr))
+    const float tscale = (float) basalt::core::exp_flag("df2_tree_tscale", 1.0);
+    const float tree_inv_temp = (!solo_sp_.greedy && solo_sp_.temperature > 0.0f)
+                                    ? (tscale / std::max(solo_sp_.temperature, 0.25f))
+                                    : (2.5f * tscale);
+    if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr, tree_inv_temp))
         return {Status::Error, e};
     using Host = basalt::core::DecodeHostTiming;
     Host::mark(Host::kDraftLaunch);
@@ -325,7 +381,71 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
     if (solo_hook_ != nullptr) (*solo_hook_)();
     if (!flushed) return {Status::Error, ce};
     rank_ahead();   // hide next round's adaptive swap ranking while the GPU executes the draft graph
-    solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
+    solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, &solo_tree_);
+    const bool tree_on = basalt::core::exp_flag("df2_tree", 0) != 0 && !pipe_on &&
+                         solo_tree_.n_nodes >= 2 && solo_tree_.n_nodes <= std::min(S, ver.solo_max_t());
+    if (tree_on) {
+        const auto* active_ss = solo_bound_ != nullptr ? solo_bound_ : &ss;
+        const auto& qst = active_ss->qsa_states[active_ss->qsa_primary()];
+        const auto qs_shapes = basalt::kernels::qsa_real_shapes();
+        const int64_t qsa_exact_bound = qs_shapes.idx_top_k + qs_shapes.idx_block - 1;
+        if (qst.kv_mode == 0 && !qst.kv_hybrid && !qst.kv_k8v5 && pos + solo_tree_.n_nodes <= qsa_exact_bound &&
+            solo_tree_.tokens[0] == anchor) {
+            // Cost-aware optimal prefix pruning: candidate_tree emits nodes in best-first descending path_p order,
+            // so any prefix [0..K-1] is a valid max-E[tokens] subtree. Pick K* maximizing E[tokens]/latency(K).
+            const int max_k = std::min(solo_tree_.n_nodes, std::min(S, ver.solo_max_t()));
+            static constexpr double kLat[9] = {0.0, 9.45, 10.35, 10.95, 11.35, 12.55, 13.00, 13.90, 15.00};
+            auto lat_ms = [](int k) -> double { return k <= 8 ? kLat[k] : (kLat[8] + 0.62 * (k - 8)); };
+            const double calib = basalt::core::exp_flag("df2_tree_calib", 0.85);
+            const double min_gain = basalt::core::exp_flag("df2_tree_min_gain", 1.00);
+            double path_p[32];
+            path_p[0] = 1.0;
+            double best_tree_rate = 1.0 / lat_ms(1), cum_e = 1.0;
+            int best_k = 1;
+            for (int k = 1; k < max_k; ++k) {
+                const int par = solo_tree_.parent[k];
+                path_p[k] = (par >= 0 ? path_p[par] : 1.0) * (double) std::clamp(solo_tree_.edge_p[k], 0.0f, 1.0f);
+                cum_e += calib * path_p[k];
+                const double r = cum_e / lat_ms(k + 1);
+                if (r > best_tree_rate) { best_tree_rate = r; best_k = k + 1; }
+            }
+            double best_lin_rate = 1.0 / lat_ms(1), lin_e = 1.0, lin_p = 1.0;
+            for (int j = 0; j < solo_n_; ++j) {
+                lin_p *= calib * (double) std::clamp(solo_conf_[j], 0.0f, 1.0f);
+                lin_e += lin_p;
+                const double r = lin_e / lat_ms(j + 2);
+                if (r > best_lin_rate) best_lin_rate = r;
+            }
+            bool has_branch = false;
+            for (int t = 1; t < best_k; ++t) has_branch = has_branch || (solo_tree_.parent[t] != t - 1);
+            if (best_k >= 3 && has_branch && best_tree_rate >= best_lin_rate * min_gain) {
+                solo_tree_.n_nodes = best_k;
+                solo_has_tree_ = true;
+                solo_n_ = best_k - 1;
+                for (int i = 0; i < solo_n_; ++i) {
+                    solo_draft_[i] = solo_tree_.tokens[i + 1];
+                    solo_conf_[i] = 2.0f;
+                }
+                draw_ptr = nullptr;
+            }
+        }
+    }
+    const int chain_on = (int) basalt::core::exp_flag("df2_chain", 0);
+    if (!solo_has_tree_ && chain_on > 0 && S > dflash2.drafts() + 1 && solo_n_ == dflash2.drafts() &&
+        (draw_ptr == nullptr || basalt::core::exp_flag("df2_chain_sampled", 0) != 0)) {
+        double joint = 1.0;
+        for (int j = 0; j < solo_n_; ++j) joint *= (double) solo_conf_[j];
+        if (joint >= basalt::core::exp_flag("df2_chain_th", 0.85)) {
+            const int room = std::min(S - 1 - solo_n_, (int) basalt::core::kMtpChainMax);
+            if (room > 0 && dflash2.draft(sess, solo_draft_[solo_n_ - 1], pos + solo_n_, s, e, nullptr)) {
+                const int n2 = dflash2.take(s, solo_draft_ + solo_n_, solo_conf_ + solo_n_, room);
+                const float cscale = (float) basalt::core::exp_flag("df2_chain_cscale", 0.90);
+                if (cscale != 1.0f)
+                    for (int j = 0; j < n2; ++j) solo_conf_[solo_n_ + j] *= cscale;
+                solo_n_ += n2;
+            }
+        }
+    }
     Host::mark(Host::kDraftWait);
     if (draw_ptr != nullptr) {
         solo_drawn_pos_ = pos;

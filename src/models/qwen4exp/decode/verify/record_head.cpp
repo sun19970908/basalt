@@ -102,8 +102,16 @@ bool Verifier::WindowRecorder::head() {
                         native_mmvq(v_.head_->type(), w, x, y, (int) N, n, T, s);
                 };
                 if (v_.head_->i8() != nullptr && !v_.hs_two_ && v_.hs_rows_ <= 0) {
+                    PdlScope ps(pdl, true);
                     w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);   // the int8 rows round once, from the floats
-                    w8a8_head(v_.head_->i8(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_, cs);
+                    if (v_.head_->i8_planed()) {
+                        const int* keep = (v_.head_keep_d_ != nullptr && !v_.batch_rec_ && T <= kVerifySegMaxT)
+                                              ? v_.head_keep_d_ : nullptr;
+                        w8a8_vhead(v_.head_->i8(), v_.head_->i8_rnorm(), (int) N, (int) v_.n_vocab_, v_.xq_, T,
+                                   keep, v_.vhead_scratch_, v_.head_logits_, cs);
+                    } else {
+                        w8a8_head(v_.head_->i8(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_, cs);
+                    }
                 } else if (v_.hs_two_ && !v_.batch_rec_ && q80p_supported((int) N, T)) {
                     // the peer's share (hs_launch) screens its rows against CUDA0's thresholds and lists its scored
                     // entries; CUDA0 posts the input first (the screen's wave fills the card, so a post launched beside it

@@ -215,4 +215,40 @@ void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream);
 /// last `window` cells: ids[q * ids_stride + j] = max(0, n_kv - window) + j and the record's width = the count.
 void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, void* stream);
 
+
+/// Compact accepted tree path rows (`path[k] -> k` for `k = 1..len-1`, `path[k] >= k`) across GDN verify buffers,
+/// PLE conv history snapshots, QSA indexer raw keys + K RoPE positions, QSA paged KV pools, and DFlash2 taps.
+struct Qwen4KvLayerCompact {
+    const int32_t* page_table = nullptr;
+    uint8_t* ptr[4] = {};
+    uint32_t bytes[4] = {};
+    int n_planes = 0;
+};
+struct Qwen4TreeCompactArgs {
+    static constexpr int kMaxQsa = 32;
+    float* h_L = nullptr;
+    float* qkv_L = nullptr;
+    float* gate_L = nullptr;
+    float* beta_L = nullptr;
+    int n_gdn = 0;
+    int mt = 0;
+    int C = 0;
+    int HV = 0;
+    float* hist_snap = nullptr;
+    int hist_floats = 0;
+    float* idx_raw_L = nullptr;
+    int n_qsa = 0;
+    int idx_dim = 0;
+    int32_t* pos_k = nullptr;
+    int n_head_kv = 0;
+    int page_size = 0;
+    float* df_taps = nullptr;
+    int df_ld = 0;
+    int64_t pos0 = 0;
+    Qwen4KvLayerCompact kv[kMaxQsa] = {};
+    int32_t path[32] = {};
+    int len = 0;
+};
+void compact_qwen4_tree(const Qwen4TreeCompactArgs& a, void* stream);
+
 }  // namespace basalt::kernels
