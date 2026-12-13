@@ -798,7 +798,7 @@ void w8a8_vhead(const void* plane, const float* r_norm, int n_in, int n_out, con
         std::exit(1);
     }
     Plane& pl = scratch_of(x_q8_1);
-    if (pl.p == nullptr || pl.n_in != n_in || pl.ncols != ncols) {
+    if (pl.p == nullptr || pl.n_in != n_in || ncols > kMaxTok) {
         basalt::log::error("basalt", "w8a8_vhead: no int8 plane quantized for this activation buffer (n_in %d, ncols %d)",
                            n_in, ncols);
         std::exit(1);
@@ -866,8 +866,9 @@ void w8a8_vhead_rows(const void* plane, int n_in, int n_out, const int32_t* ids,
                      float* y, void* stream) {
     namespace i8 = basalt::prefill::i8;
     Plane& pl = scratch_of(x_q8_1);
-    if (n_in != kVheadIn || pl.p == nullptr || pl.n_in != n_in || pl.ncols != ncols) {
-        basalt::log::error("basalt", "w8a8_vhead_rows: unsupported shape or unquantized buffer");
+    if (n_in != kVheadIn || pl.p == nullptr || pl.n_in != n_in || ncols < 1 || ncols > kMaxTok) {
+        basalt::log::error("basalt", "w8a8_vhead_rows: unsupported shape or unquantized buffer (n_in %d, ncols %d)",
+                           n_in, ncols);
         std::exit(1);
     }
     const auto s = (cudaStream_t) stream;
@@ -888,7 +889,9 @@ void w8a8_vhead_rows(const void* plane, int n_in, int n_out, const int32_t* ids,
         if (nc == 1) launch_full(std::integral_constant<int, 1>{});
         else if (nc == 2) launch_full(std::integral_constant<int, 2>{});
         else if (nc <= 4) launch_full(std::integral_constant<int, 4>{});
-        else launch_full(std::integral_constant<int, 8>{});
+        else if (nc <= 8) launch_full(std::integral_constant<int, 8>{});
+        else if (nc <= 12) launch_full(std::integral_constant<int, 12>{});
+        else launch_full(std::integral_constant<int, 16>{});
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -901,7 +904,7 @@ void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, 
                     float* y, void* stream) {
     namespace i8 = basalt::prefill::i8;
     Plane& pl = scratch_of(x_q8_1);
-    if (pl.p == nullptr || pl.n_in != n_in || pl.ncols != ncols) {
+    if (pl.p == nullptr || pl.n_in != n_in || ncols < 1 || ncols > kMaxTok) {
         basalt::log::error("basalt", "w8a8_head_rows: no int8 plane quantized for this activation buffer (n_in %d, ncols %d)",
                            n_in, ncols);
         std::exit(1);
@@ -914,7 +917,7 @@ void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, 
 void w8a8_head(const void* plane, int n_in, int n_out, const void* x_q8_1, int ncols, float* y, void* stream) {
     namespace i8 = basalt::prefill::i8;
     Plane& pl = scratch_of(x_q8_1);
-    if (pl.p == nullptr || pl.n_in != n_in || pl.ncols != ncols) {
+    if (pl.p == nullptr || pl.n_in != n_in || ncols < 1 || ncols > kMaxTok) {
         basalt::log::error("basalt", "w8a8_head: no int8 plane quantized for this activation buffer (n_in %d, ncols %d)", n_in, ncols);
         std::exit(1);
     }
