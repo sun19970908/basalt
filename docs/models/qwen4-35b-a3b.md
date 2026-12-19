@@ -206,7 +206,7 @@ Off while it loops (two or more passes):
 
 | Feature | Why |
 | --- | --- |
-| Control vectors (`--control-vector`) | Refused: a vector is added per physical layer, with no per-visit form. |
+| Control vectors (`--control-vector`) | Applied on each layer's final visit (`cur->final`) in verify windows (after `loop_gate_select` where materialized) and prefill; early-exiting adaptive decode tokens receive core layers only at the core exit and coda. |
 | `--profile` | Refused: its stamps are kept per physical layer, which the visits share. |
 | The CLI's token path (without `--spec N` and `--prefill`, `--no-capture`, `--graph-only`, GPU stages) | Refused: only the verify windows and the batched prompt path run the passes. |
 | A `gpu-mode split` cut inside the core | Refused, naming the cut: a token's passes run on one card. |

@@ -253,7 +253,7 @@ bool Verifier::WindowRecorder::post(size_t k) {
                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
                             sh_read ? v_.sh_g_ : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
-    } else if (n <= comb_columns(l + 1) && l + 1 < v_.le_ && !cur->materialize && !cvec().covers(l) && dec_hc && K <= 16) {
+    } else if (n <= comb_columns(l + 1) && l + 1 < v_.le_ && !cur->materialize && !(cur->final && cvec().covers(l)) && dec_hc && K <= 16) {
         // a narrow window: the next layer's first read forms it (flush_comb when that read does not apply it); a        // wide window keeps the kernel, whose work the read would repeat per token
         comb_def = true;
     } else if (n > 1) {   // one launch for the window's rows
@@ -320,7 +320,8 @@ bool Verifier::WindowRecorder::layer_tail(int64_t l) {
             loop_gate_select(Rt(0), v_.gate_r0_, v_.gate_r1_, v_.gate_syn_, c.tau_p1, c.tau_p2, n, (int) (HC * N),
                              c.passes, cs);
         }
-    } else if (cvec().covers(l)) {
+        if (cur->final && cvec().covers(l)) cvec_apply(Rt(0), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
+    } else if (cur->final && cvec().covers(l)) {
         cvec_apply(Rt(0), l, n, HC * N, v_.bo_, N, v_.inj2_, HC, true, cs);
     }
     return true;

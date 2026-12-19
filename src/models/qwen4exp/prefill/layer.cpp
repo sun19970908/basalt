@@ -171,7 +171,7 @@ bool Prefill::Run::Chunk::layer(size_t step) {
         // where the looped adapter keeps or rewrites R)
         const int64_t nl = half == 0 ? l : step + 1 < steps.size() ? steps[step + 1].layer : LE;
         const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
-                          !(half == 1 && basalt::kernels::cvec().covers(l)) && !(half == 1 && cur->materialize);
+                          !(half == 1 && cur->final && basalt::kernels::cvec().covers(l)) && !(half == 1 && cur->materialize);
         if (fuse) {
             const core::LayerView vn(*m.wt, nl);
             const char* pn = half == 0 ? "hc_ffn_" : "hc_attn_";
@@ -198,7 +198,7 @@ bool Prefill::Run::Chunk::layer(size_t step) {
             gr_write(m.Rb, m.bo, m.inj, T, m.cs);
         }
         m.comb = HcCombine{};
-        if (half == 1 && basalt::kernels::cvec().covers(l)) {   // --control-vector-scaled, over the FP32 rows
+        if (half == 1 && cur->final && basalt::kernels::cvec().covers(l)) {   // --control-vector-scaled, over the FP32 rows
             r_widen(m.Rb, T * D, m.cs);
             basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
             r_narrow(m.Rb, T * D, m.cs);

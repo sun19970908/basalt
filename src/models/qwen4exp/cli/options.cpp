@@ -124,9 +124,7 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu)
         // the loop runs in the verify windows and the batched prompt path of the stage that holds its whole core (a layer
         // split's cut inside the core is refused where the cut is made, LayerSplit::split_place)
         const char* why = nullptr;
-        if (!o.cvec_files.empty())
-            why = "--loop-adapter and --control-vector cannot be combined";
-        else if (basalt::core::diagnostics().profile)
+        if (basalt::core::diagnostics().profile)
             why = "--loop-adapter does not run with --profile";
         else if ((!o.serve && (o.spec < 2 || !o.prefill_given)) || o.no_capture || o.graph_only || o.gpu_stages ||
                  o.gpu_only_full || o.prefill_until > 0)
