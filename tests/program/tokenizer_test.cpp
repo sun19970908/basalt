@@ -133,6 +133,17 @@ void synthetic() {
     CHECK((ids == std::vector<int32_t>{'a', 258, 'x'}));
     CHECK(whole.encode("x<|ctl|>y", true, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{'x', 261, 'y'}));
+    // Isolated bytes, one-token memo hits and literal boundaries in the same stream.
+    for (int pass = 0; pass < 2; ++pass) {
+        for (Tokenizer* entry : {&t, &whole}) {
+            CHECK(entry->encode("123<|ctl|>ab456", true, {}, {}, ids, err));
+            CHECK((ids == std::vector<int32_t>{'1', '2', '3', 261, 256, '4', '5', '6'}));
+            for (int ch = 0; ch < 256; ++ch) {
+                CHECK(entry->encode(std::string(1, (char) ch), false, {}, {}, ids, err));
+                CHECK(ids.size() == 1 && ids.front() == ch);
+            }
+        }
+    }
     std::string bad;
     CHECK(!t.load("{\"a\":1", "", "[]", bad));
     // a merges.txt saved with CRLF line ends reads like the LF one

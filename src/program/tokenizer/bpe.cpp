@@ -271,12 +271,6 @@ bool Tokenizer::merge_piece(const uint8_t* p, size_t n, std::vector<int32_t>& ou
         }
         n = sym_.size();
     } else {
-        if (n == 1) {
-            const int32_t id = byte_id_[p[0]];
-            if (id < 0) { err = "a byte has no token in the vocabulary"; return false; }
-            out.push_back(id);
-            return true;
-        }
         if (n <= kScanMaxSymbols) {
             int32_t sym[kScanMaxSymbols];
             uint32_t rank[kScanMaxSymbols];
@@ -390,6 +384,13 @@ bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, s
         const char* p = text.data() + begin;
         const size_t n = end - begin;
         begin = end;
+        // A single byte cannot merge. Byte BPE builds both tables from the same canonical entry.
+        if (n == 1 && !spm_) {
+            const int32_t id = byte_id_[(uint8_t) p[0]];
+            if (id < 0) { err = "a byte has no token in the vocabulary"; return false; }
+            out.push_back(id);
+            continue;
+        }
         const bool memoable = n <= kMemoMaxPiece;
         uint64_t h = 0;
         size_t slot = 0;
@@ -401,7 +402,8 @@ bool Tokenizer::encode_plain(std::string_view text, std::vector<int32_t>& out, s
             while (memo_[slot].key_len != 0) {
                 const MemoEntry& e = memo_[slot];
                 if (e.hash == h && e.key_len == n && std::memcmp(memo_keys_.data() + e.key_off, p, n) == 0) {
-                    out.insert(out.end(), memo_ids_.begin() + e.ids_off, memo_ids_.begin() + e.ids_off + e.ids_len);
+                    if (e.ids_len == 1) out.push_back(memo_ids_[e.ids_off]);
+                    else out.insert(out.end(), memo_ids_.begin() + e.ids_off, memo_ids_.begin() + e.ids_off + e.ids_len);
                     hit = true;
                     break;
                 }
