@@ -9,16 +9,27 @@
 // A window supplies the slot offset in its index; prompt kernels supply only the cell.
 int main() {
     using basalt::models::qwen4exp::serve::copy_tail;
-    for (int n = 1; n <= 4096; ++n) {
-        const int tail = copy_tail(n, 8, 16);
-        const int prefix = n - tail;
-        if (tail < 1 || (tail > 8 && tail != 16) || prefix < 0 || prefix % 8 ||
-            prefix / 16 + (prefix % 16 != 0) + 1 > (n + 7) / 8 || copy_tail(n, 8, 8) != 1) {
-            std::fprintf(stderr, "bad prompt split: %d into %d and %d\n", n, prefix, tail);
-            return 1;
+    using basalt::models::qwen4exp::serve::copy_rows;
+    if (copy_rows(0, 8, 32) != 0 || copy_rows(32, 8, 8) != 8 || copy_tail(32, 8, 8) != 1) return 1;
+    for (int wide : {16, 32}) {
+        for (int n = 1; n <= 4096; ++n) {
+            int left = n, chunks = 0;
+            const int tail = copy_tail(n, 8, wide);
+            while (left > 0) {
+                const int t = copy_rows(left, 8, wide);
+                if (t < 1 || t > left || t > wide || (t > 8 && t != 16 && t != 32) ||
+                    (t == left && t != tail) || (t != left && t % 8 != 0)) {
+                    std::fprintf(stderr, "bad split: width %d, rows %d, left %d, tile %d, tail %d\n", wide, n, left, t, tail);
+                    return 1;
+                }
+                left -= t;
+                ++chunks;
+            }
+            const int rem = n % wide;
+            if (chunks != n / wide + rem / 16 + (rem % 16 + 7) / 8) return 1;
         }
     }
-    std::puts("prompt windows: 4096 lengths passed");
+    std::puts("prompt windows: 4096 lengths at each copy width passed");
     constexpr int offset = 64, cell = 7;
     for (int window : {0, 1}) for (int own : {0, 1}) for (int success : {0, 1}) {
         int base = 0, selections = 0, windows = 0, prompts = 0, row = -1;

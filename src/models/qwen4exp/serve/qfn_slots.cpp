@@ -7,6 +7,7 @@
 #include "qfn_read.hpp"
 #include "qfn_session.hpp"
 #include "slot_read.hpp"
+#include "copy_window.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -689,11 +690,11 @@ bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, in
     const bool wide = df_on && !read_others_ && self.solo_copy_window() > S &&
                       (solo() || solo_enter(self.slot(), a));
     const int normal = mtp_on || df_on || read_others_ ? S : std::max(S, ver.solo_max_t());
-    const int W = wide ? std::min(self.solo_copy_window(), basalt::kernels::kDecMaxT) : normal;
+    const int W = wide ? self.solo_copy_window() : normal;
     std::vector<int32_t> win((size_t) W), nxt((size_t) W);
     for (int64_t q = a; q < b;) {
         if (r.stop && r.stop()) { e = "cancelled"; return false; }
-        const int T = b - q >= W ? W : (int) std::min<int64_t>(normal, b - q);
+        const int T = copy_rows(b - q, normal, W);
         for (int t = 0; t < T; ++t) {
             win[(size_t) t] = (int32_t) ids[q + t];
             nxt[(size_t) t] = (int32_t) ids[q + t + 1];

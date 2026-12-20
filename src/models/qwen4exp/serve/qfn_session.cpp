@@ -78,7 +78,7 @@ int QfnSession::window_limit(int64_t) const {
 }
 int QfnSession::solo_prompt_tail(int64_t rows) const {
     if (rows - 1 > e_.o.short_read || !e_.ver.wide_copies() || e_.read_others_) return 1;
-    return copy_tail(rows, max_window(), std::min(solo_copy_window(), basalt::kernels::kDecMaxT));
+    return copy_tail(rows, max_window(), solo_copy_window());
 }
 int64_t QfnSession::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& QfnSession::batch_shared() { return e_.slot_shared; }
