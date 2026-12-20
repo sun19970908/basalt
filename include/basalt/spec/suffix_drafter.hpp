@@ -9,7 +9,7 @@
 // fill with recent repeats, while the longer key still finds an old source of the text being quoted. The tables double as
 // the history grows, up to 128 to 256 bytes per token of capacity (8 more per token used); appends are amortized O(1).
 // A proposal checks the candidates of both, extends each match backwards up to `max_match`, and takes the longest
-// (most recent on ties). Matches shorter than `min_match` propose nothing.
+// (a continuing long copy wins ties, otherwise the most recent). Shorter than `min_match` proposes nothing.
 #pragma once
 
 #include <cstddef>
@@ -68,6 +68,8 @@ private:
     size_t max_cap_ = 1;
     size_t used_[2] = {0, 0};   // the slots in use in table_ and long_
     int last_match_ = 0;
+    size_t copy_distance_ = 0;   // source of a recent long match, even after its index slots are reused
+    int continued_match(const int32_t* extra, size_t extra_n, size_t& end) const;
 };
 
 }  // namespace basalt::spec

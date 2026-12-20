@@ -27,6 +27,7 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
 
 void SuffixDrafter::reset() {
     hist_.clear();
+    copy_distance_ = 0;
     for (const uint32_t d : dirty_) (d & kLongBit ? long_ : table_)[d & ~kLongBit] = Slot{};   // only what was filled
     dirty_.clear();
     used_[0] = used_[1] = 0;
@@ -57,6 +58,7 @@ bool SuffixDrafter::is_prefix_of(const int32_t* tokens, size_t n) const {
 void SuffixDrafter::sync_prefix(const int32_t* tokens, size_t n, bool extend) {
     if (!extend) reset();
     last_match_ = 0;
+    copy_distance_ = 0;
     const size_t h = hist_.size();
     if (n > h) append(tokens + h, n - h);
 }
@@ -73,6 +75,7 @@ bool SuffixDrafter::sync_and_append(const int32_t* tokens, size_t n, int32_t pic
         !prepared->hist_.empty() && prepared->hist_.size() - 1 == n && prepared->hist_.back() == pick &&
         (n == 0 || std::memcmp(prepared->hist_.data(), tokens, n * sizeof(int32_t)) == 0)) {
         *this = *prepared;
+        copy_distance_ = 0;
         last_match_ = 0;
         return true;
     }
@@ -125,6 +128,20 @@ void SuffixDrafter::push(Slot* s, size_t end) {
     if (s->n < WAYS) ++s->n;
 }
 
+// A repeated field name can evict the quoted occurrence from both bounded tables.
+// Recheck its position against actual tokens, including any pending output, before taking it.
+int SuffixDrafter::continued_match(const int32_t* extra, size_t extra_n, size_t& end) const {
+    const size_t n = hist_.size() + extra_n;
+    if (copy_distance_ < (size_t) LONG_ORDER || copy_distance_ >= n) return 0;
+    const size_t p = n - 1 - copy_distance_;
+    const auto at = [&](size_t i) { return i < hist_.size() ? hist_[i] : extra[i - hist_.size()]; };
+    int len = 0;
+    while (len < max_match_ && (size_t) len <= p && at(p - len) == at(n - 1 - len)) ++len;
+    if (len < 2 * LONG_ORDER) return 0;
+    end = p;
+    return len;
+}
+
 int SuffixDrafter::propose(int max_k, int32_t* out) {
     last_match_ = 0;
     const size_t n = hist_.size();
@@ -135,7 +152,8 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     const Slot* slots[2] = {n >= (size_t) LONG_ORDER ? find_slot(long_, long_key_at(cur), false) : nullptr,
                             find_slot(table_, key_at(cur), false)};
     size_t best_end = 0;
-    int best_len = 0;
+    int best_len = continued_match(nullptr, 0, best_end);
+    copy_distance_ = 0;
     for (const Slot* s : slots) {
         if (s == nullptr) continue;
         for (int w = 0; w < s->n; ++w) {
@@ -143,11 +161,12 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
             if (p >= cur) continue;                         // the current suffix itself
             int len = 0;
             while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
-            if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
+            if (len > best_len) { best_len = len; best_end = p; }
         }
     }
     if (best_len < min_match_) return 0;
     last_match_ = best_len;
+    if (best_len >= 2 * LONG_ORDER) copy_distance_ = cur - best_end;
     int k = 0;
     // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
     for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
@@ -184,7 +203,7 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
     const Slot* slots[2] = {tot >= (size_t) LONG_ORDER ? find_slot_ro(long_, lkey) : nullptr,
                             find_slot_ro(table_, tri_key)};
     size_t best_end = 0;
-    int best_len = 0;
+    int best_len = continued_match(extra, extra_n, best_end);
     for (size_t p = cur > 0 ? cur - 1 : 0; p >= base_n && p < cur; --p) {
         int len = 0;
         while (len < max_match_ && len <= (int) p && at(p - (size_t) len) == at(cur - (size_t) len)) ++len;

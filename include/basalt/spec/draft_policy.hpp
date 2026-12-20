@@ -65,6 +65,8 @@ public:
     /// Only the round's time for window size `t` (e.g. a grammar-modified window whose drafts were not all the drafter's).
     void observe_cost(int t, double round_ms);
 
+    /// A reliable suffix that fills the useful part of the window can replace a neural draft.
+    bool skip_neural(int lookup_k, int match) const;
     double lookup_rate(int match) const;   // current q for a match length
     double chance_rate(float chance) const;   // current q for a draft stated at `chance`
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens

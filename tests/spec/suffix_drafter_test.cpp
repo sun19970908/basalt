@@ -119,6 +119,28 @@ void unit_tests() {
         check(n == 4 && out[0] == 1012 && out[3] == 1015, "an old source behind a common trigram is found");
         check(d.last_match() >= 12, "its match is the whole quoted stretch");
     }
+    {   // enough repeated fields to displace the true source from both tables
+        SuffixDrafter d(3, 64);
+        std::vector<int32_t> doc;
+        for (int row = 0; row <= SuffixDrafter::WAYS; ++row) {
+            for (int i = 0; i < 32; ++i) doc.push_back(100 + row * 32 + i);
+            for (int i = 0; i < 16; ++i) doc.push_back(1000 + i);
+            doc.push_back(2000 + row);
+        }
+        d.sync(doc.data(), doc.size());
+        d.append(doc.data(), 32);
+        int32_t out[8] = {};
+        check(d.propose(7, out) == 7 && out[0] == 1000, "a long match starts the copy");
+        d.append(doc.data() + 32, 9);
+        int m = 0;
+        check(d.propose_after(doc.data() + 41, 7, 7, out, &m) == 7 && out[0] == 2000 && m == 48,
+              "pending rows keep the old source through repeated fields");
+        d.append(doc.data() + 41, 7);
+        check(d.propose(7, out) == 7 && out[0] == 2000 && d.last_match() == 48,
+              "the real append agrees with the pending rows");
+        d.append(9999);
+        check(d.propose(7, out) == 0, "an edit breaks the continued match");
+    }
     {   // a reset forgets the whole history
         SuffixDrafter d;
         std::vector<int32_t> doc;

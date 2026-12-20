@@ -56,6 +56,18 @@ int run(DraftPolicy& p, float stated, float q, int rounds, double (*c)(int)) {
 int run_draft_policy_test() {
     std::printf("draft_policy_test\n");
     {
+        bool ok = !DraftPolicy(1).skip_neural(0, 32);
+        for (int t = 2; t <= DraftPolicy::kMaxT; ++t) {
+            DraftPolicy p(t);
+            const int need = t <= 8 ? t - 1 : 8;
+            const int m = t <= 8 ? 48 : 16;
+            ok = ok && p.skip_neural(need, m) && !p.skip_neural(need - 1, m) && !p.skip_neural(need, m - 1);
+            for (int i = 0; i < 10; ++i) p.observe(true, t, 0, m, cost(t));
+            ok = ok && !p.skip_neural(need, m);
+        }
+        check(ok, "lookup skip counts the anchor and requires a long, reliable match");
+    }
+    {
         DraftPolicy p(6);
         for (int i = 0; i < 50; ++i) p.observe(false, 4, 2, 0, cost(4));   // MTP windows of 4: 3 tokens each
         const DraftPolicy::Pick k = p.choose(4, 0, 0);
