@@ -78,7 +78,7 @@ int QfnSession::window_limit(int64_t) const {
 }
 int QfnSession::solo_prompt_tail(int64_t rows) const {
     if (rows - 1 > e_.o.short_read || !e_.ver.wide_copies() || e_.read_others_) return 1;
-    return copy_tail(rows, max_window(), solo_copy_window());
+    return copy_tail(rows, max_window(), std::min(solo_copy_window(), basalt::kernels::kDecMaxT));
 }
 int64_t QfnSession::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& QfnSession::batch_shared() { return e_.slot_shared; }
@@ -376,7 +376,9 @@ int QfnSession::own_window(const float* chance, int n) const {
     const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum_ : cum_;
     // DMTP has already paid for both T1 and the parallel block. Keep more of
     // that block when the extra verification rows cost less than another round.
-    const float threshold = e_.dm_on ? 0.65f * cum.th() : cum.th();
+    // The whole block is already available. Keep slightly more of it on the wide single-card path.
+    const float factor = e_.dm_on ? 0.65f : e_.df_on && solo_now() && e_.ver.wide_copies() ? 0.8f : 1.0f;
+    const float threshold = factor * cum.th();
     while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;
     return T;
 }

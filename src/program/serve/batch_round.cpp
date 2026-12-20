@@ -807,6 +807,7 @@ bool Runtime::batch_round() {
             int64_t max_pos = 0;
             for (int i = 0; i < n_local; ++i) max_pos = std::max(max_pos, bs[(size_t) slots_in[(size_t) i]].p);
             spec_cap = max_pos >= 4096 ? std::min(cap, kLongSpecCap) : std::min(cap, kShortSpecCap);
+            if (total_act == 1 && s0.series_rows > 0) spec_cap = std::max(spec_cap, std::min(cap, s0.series_rows));
             const int row_cap = std::min(cap, std::max(n_local, spec_cap));
             per_slot_cap = std::min(row_cap, slot_cap_by_n);
             for (int i = 0; i < n_local; ++i) {

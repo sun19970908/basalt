@@ -107,6 +107,17 @@ struct RecSmem : RecSmemCore<M> {
     uint4 wab[2][32 * NJ];         // the head's alpha and beta rows
 };
 
+// The output scratch starts after the cluster gate exchange, when the weights are dead.
+template<>
+struct RecSmem<8, 32, false> : RecSmemCore<32> {
+    union {
+        uint4 wab[2][32 * 8];
+        float oc[32][32];
+    };
+    float wsum[32][4];
+};
+static_assert(sizeof(RecSmem<8, 32>) <= 48 * 1024);
+
 template<int NJ, int M>
 struct RecSmem<NJ, M, true> : RecSmemCore<M> {
     uint4 wab[2][32 * NJ];         // the head's alpha and beta rows
@@ -501,7 +512,16 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_tree32_kernel
     extern __shared__ __align__(16) unsigned char dyn_smem[];
     auto& sm = *reinterpret_cast<RecSmem<NJ, 32>*>(dyn_smem);
     cg::cluster_group cl = cg::this_cluster();
-    rec_block<32, NJ, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
+    if constexpr (NJ == 8) {
+        // A linear copy has no parent links, peer output, or in-place commit.
+        DecRecArgs rows = a;
+        rows.tree_parent = nullptr;
+        rows.qkv_out = nullptr;
+        rows.state_out = nullptr;
+        rec_block<32, NJ, false>(rows, 32, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
+    } else {
+        rec_block<32, NJ, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
+    }
 }
 #endif  // !DM_REC_NO_CLUSTERS
 
@@ -852,7 +872,8 @@ template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_k
 template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
 
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
-    const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
+    const bool wide_dense = (a.n_embd == 5120 && n_tok <= 32) ||
+                            (a.n_embd == 2048 && n_tok == 32 && !a.tree_parent && !a.qkv_out && !a.state_out && !a.nk);
     if (n_tok < 1 || (n_tok > kDecMaxT && !wide_dense) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
         mapped_heads(a) < 1) {
         basalt::log::error("basalt", "dec_gdn_rec: invalid arguments");
@@ -860,7 +881,15 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
-    if (n_tok > 16 && a.n_embd == 5120) {
+    if (n_tok > 16 && a.n_embd == 2048) {
+        constexpr size_t smem = sizeof(RecSmem<8, 32>);
+        const cudaError_t attr = cudaFuncSetAttribute(rec_tree32_kernel<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        if (attr != cudaSuccess) {
+            basalt::log::error("basalt", "dec_gdn_rec: shared memory: %s", cudaGetErrorString(attr));
+            std::exit(1);
+        }
+        launch_pdl(rec_tree32_kernel<8>, grid, block, smem, s, a, n_tok);
+    } else if (n_tok > 16 && a.n_embd == 5120) {
         constexpr size_t smem = sizeof(RecSmem<20, 32>);
         static bool attr_set = false;
         if (!attr_set) {

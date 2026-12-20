@@ -33,6 +33,9 @@ namespace {
 constexpr int kMaxTok = 1024;
 constexpr int kMaxIn = 8192;
 constexpr int kVheadIn = 2048;
+// A 32-row view follows the ordinary activation codes and their scales in the existing scratch.
+constexpr int kMmaViewOffset = 32 * kVheadIn + 256;
+static_assert(kMmaViewOffset + 32 * kVheadIn <= kMaxTok * kMaxIn);
 constexpr int kVHist = 1024;
 constexpr float kVBin = 4.0f;
 constexpr int kVKeepMax = 64;
@@ -93,8 +96,14 @@ __global__ void __launch_bounds__(256) w8a8_quantize_kernel(const float* x, int8
         const float4 v = *reinterpret_cast<const float4*>(xr + i);
         const int q0 = max(-127, min(127, __float2int_rn(v.x * inv))), q1 = max(-127, min(127, __float2int_rn(v.y * inv))),
                   q2 = max(-127, min(127, __float2int_rn(v.z * inv))), q3 = max(-127, min(127, __float2int_rn(v.w * inv)));
-        *reinterpret_cast<uint32_t*>(xo + (size_t) tok * n_in + i) = (uint32_t) (uint8_t) q0 | ((uint32_t) (uint8_t) q1 << 8) |
+        const uint32_t packed = (uint32_t) (uint8_t) q0 | ((uint32_t) (uint8_t) q1 << 8) |
                                                                       ((uint32_t) (uint8_t) q2 << 16) | ((uint32_t) (uint8_t) q3 << 24);
+        *reinterpret_cast<uint32_t*>(xo + (size_t) tok * n_in + i) = packed;
+        if (ncols == 32 && n_in == kVheadIn) {
+            const int tile = i / 128, j = (i / 8) % 4, sub = (i / 32) % 4;
+            const int off = ((tile * 4 + j)*32 + tok)*4 + sub;
+            reinterpret_cast<uint32_t*>(xo + kMmaViewOffset)[2 * off + (i / 4) % 2] = packed;
+        }
         lsum += q0 + q1 + q2 + q3;
         lsq += (float) (q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
     }
@@ -723,6 +732,69 @@ __global__ void __launch_bounds__(256) w8a8_vhead_full_kernel(const uint8_t* __r
     }
 }
 
+struct W8HeadTile {
+    uint4 high;
+    uint2 mid, low;
+    __device__ __forceinline__ void fetch(const uint8_t* base, int k) {
+        high = __ldcs(reinterpret_cast<const uint4*>(base) + k);
+        mid = __ldcs(reinterpret_cast<const uint2*>(base + 1024) + k);
+        low = __ldcs(reinterpret_cast<const uint2*>(base + 1536) + k);
+    }
+    __device__ __forceinline__ uint2 decode(int j) const {
+        const uint32_t words[4] = {high.x,high.y,high.z,high.w};
+        const uint32_t m = (j < 2 ? mid.x : mid.y) >> (16 * (j & 1));
+        const uint32_t l = (j < 2 ? low.x : low.y) >> (16 * (j & 1));
+        const uint32_t hi = words[j];
+        return make_uint2(((((hi << 4) & 0xf0f0f0f0u) | (unpack2x4(m & 255u) << 2) | unpack2x4(l & 255u)) ^ 0x80808080u),
+                          (((hi & 0xf0f0f0f0u) | (unpack2x4((m >> 8) & 255u) << 2) | unpack2x4((l >> 8) & 255u)) ^ 0x80808080u));
+    }
+};
+
+// A warp scores sixteen rows for all columns. The two K operands use the same permutation
+// within each 128-byte strip. Every dot stays integral until the final application of scales.
+__global__ void __launch_bounds__(256, 2) w8a8_vhead_mma(const uint8_t* __restrict__ codes,
+        const float* __restrict__ scales, const int8_t* __restrict__ xo, const float* __restrict__ xs,
+        int n_out, float* __restrict__ y) {
+
+    constexpr int NC = 32;
+    const auto* act = reinterpret_cast<const uint2*>(xo + kMmaViewOffset);
+    const int tid = threadIdx.x, lane = tid & 31, group = lane >> 2, sub = lane & 3;
+    const int r = (blockIdx.x * 8 + (tid >> 5)) * 16 + group;
+    const uint8_t* row0 = codes + (size_t) r * kVheadIn;
+    const uint8_t* row1 = row0 + 8 * kVheadIn;
+    int d[NC / 8][4] = {};
+    pdl_wait();
+#pragma unroll 2
+    for (int k = 0; k < kVheadIn / 128; ++k) {
+        const int off = k * 4 + sub;
+        W8HeadTile a,b;
+        a.fetch(row0,off); b.fetch(row1,off);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint2 x = a.decode(j), z = b.decode(j);
+#pragma unroll
+            for (int c = 0; c < NC / 8; ++c) {
+                const uint2 t = __ldg(act + (k*4+j)*NC*4 + c*32 + lane);
+                asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                    : "+r"(d[c][0]), "+r"(d[c][1]), "+r"(d[c][2]), "+r"(d[c][3])
+                    : "r"(x.x),"r"(z.x),"r"(x.y),"r"(z.y),"r"(t.x),"r"(t.y));
+            }
+        }
+    }
+    const float sc0 = __ldg(scales + r), sc1 = __ldg(scales + r + 8);
+#pragma unroll
+    for (int c = 0; c < NC / 8; ++c) {
+        const int t = c*8 + 2*sub;
+        const float a = __ldg(xs + t), b = __ldg(xs + t + 1);
+        float* y0 = y + (size_t) t * n_out + r;
+        y0[0] = (float)d[c][0] * (sc0*a);
+        y0[n_out] = (float)d[c][1] * (sc0*b);
+        y0[8] = (float)d[c][2] * (sc1*a);
+        y0[n_out + 8] = (float)d[c][3] * (sc1*b);
+    }
+    pdl_launch_dependents();
+}
+
 struct Plane {
     uint8_t* p = nullptr;
     int n_in = 0, ncols = 0;
@@ -811,8 +883,10 @@ void w8a8_vhead(const void* plane, const float* r_norm, int n_in, int n_out, con
     const int32_t* xsum_base = plane_xsum(pl.p);
     const float* xl2_base = plane_xl2(pl.p);
 
-    const bool screened = keep_d != nullptr && scratch != nullptr && r_norm != nullptr && ncols <= kVMaxCols;
-    if (screened) {
+    if (ncols == 32 && n_out % 128 == 0) {
+        launch_pdl(w8a8_vhead_mma, dim3((unsigned)n_out/128), dim3(256), 0, s,
+                   codes, scales, xo_base, xs_base, n_out, y);
+    } else if (keep_d && scratch && r_norm && ncols <= kVMaxCols) {
         const int gb = screen_blocks();
         const int rb = (n_out + kVRefPerBlock - 1) / kVRefPerBlock;
         auto* vs = static_cast<W8VScratch*>(scratch);

@@ -176,12 +176,12 @@ public:
     int max_t() const { return max_t_; }
     /// The bytes of the device arena init carved.
     uint64_t arena_held() const { return arena_held_; }
-    static constexpr int kSoloGraphCap = basalt::kernels::kDecMaxT;
+    static constexpr int kSoloGraphCap = 2 * basalt::kernels::kDecMaxT;
     /// With a wide copy window only the ordinary widths and the full copy width need graphs.
     void set_wide_copies(bool on) { wide_copies_ = on; }
     bool wide_copies() const { return wide_copies_; }
     bool solo_width(int t) const {
-        return !wide_copies_ || t <= basalt::kernels::kVerifySegMaxT || t == solo_max_t();
+        return !wide_copies_ || t <= basalt::kernels::kVerifySegMaxT || t == basalt::kernels::kDecMaxT || t == solo_max_t();
     }
     int solo_max_t() const { return max_t_ < solo_cap_ ? max_t_ : solo_cap_; }
     /// The rows of a batch window the device-planned MoE tail holds (0: the tail is off; a window of more rows plans its

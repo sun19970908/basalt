@@ -105,7 +105,7 @@ bool Verifier::WindowRecorder::head() {
                     PdlScope ps(pdl, true);
                     w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);   // the int8 rows round once, from the floats
                     if (v_.head_->i8_planed()) {
-                        const int* keep = (v_.head_keep_d_ != nullptr && !v_.batch_rec_ && T <= kVerifySegMaxT)
+                        const int* keep = (v_.head_keep_d_ != nullptr && !v_.batch_rec_ && T <= Verifier::kSoloGraphCap)
                                               ? v_.head_keep_d_ : nullptr;
                         w8a8_vhead(v_.head_->i8(), v_.head_->i8_rnorm(), (int) N, (int) v_.n_vocab_, v_.xq_, T,
                                    keep, v_.vhead_scratch_, v_.head_logits_, cs);

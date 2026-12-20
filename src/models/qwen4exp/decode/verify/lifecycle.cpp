@@ -295,7 +295,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(sizeof(basalt::kernels::DraftTree) + 16, (void**) &h_dtree_, (void**) &m_dtree_) &&
               mapped(T * basalt::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
               mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_) &&
-              mapped((3 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
+              mapped((5 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
               mapped(64, (void**) &h_pend_, (void**) &m_pend_) &&
               mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
               mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
@@ -401,13 +401,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         gdn_in_place_ = basalt::core::exp_flag("gdn_in_place", 1) != 0;
         mid_rec_flags_ = basalt::core::exp_flag("mid_rec_flags", 0) != 0;
         if (g.n_embd == 2048 && lb_ == 0 && le_ >= g.n_layers && peer_ == nullptr && xpeers_.empty()) {
-            const bool copy_rows = wide_copies_ && max_t_ >= kSoloGraphCap && sms == 36 &&
+            const bool copy_rows = wide_copies_ && max_t_ >= basalt::kernels::kDecMaxT && sms == 36 &&
                                    basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape;
-            int want = (int) basalt::core::exp_flag("solo_max_t", copy_rows ? kSoloGraphCap : basalt::kernels::kVerifySegMaxT);
+            const int copy_cap = max_t_ >= kSoloGraphCap && g.n_expert_used == 8 ? kSoloGraphCap : basalt::kernels::kDecMaxT;
+            int want = (int) basalt::core::exp_flag("solo_max_t", copy_rows ? copy_cap : basalt::kernels::kVerifySegMaxT);
             if (basalt::core::exp_flag("df2_tree", 1) != 0)
                 want = std::max(want, (int) basalt::core::exp_flag("df2_tree_nodes", 8));
             solo_cap_ = std::clamp(want, basalt::kernels::kVerifySegMaxT, kSoloGraphCap);
-            wide_copies_ = copy_rows && solo_cap_ == kSoloGraphCap;
+            wide_copies_ = copy_rows && (solo_cap_ == kSoloGraphCap || solo_cap_ == basalt::kernels::kDecMaxT);
         } else {
             wide_copies_ = false;
         }
