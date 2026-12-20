@@ -93,6 +93,48 @@ int run_series_draft_test() {
     std::array<int32_t, 32> too_many{};
     check(!engine.propose(seq, zero, zero, too_many), "too many drafts");
 
+    // Changing differences, including a turn, a partially emitted number, and multiple
+    // independent columns. Fixed-seed generated series are disjoint from the timing fixtures.
+    size_t checked = 0;
+    std::mt19937 gen(709);
+    for (int run = 0; run < 96; ++run) {
+        const int inc = 1 + (int) (gen() % 19);
+        const int shift = (int) (gen() % 35);
+        const int start = (int) (gen() % 131);
+        Tokens a;
+        for (int i = 0; i < 81; ++i) {
+            a.push_back(6200);
+            append_number(a, start + i, 0);
+            a.push_back(6900);
+            append_number(a, inc * (i - shift) * (i - shift), 6);
+            a.push_back(6010);
+            append_number(a, i * (i + 1) / 2, 0);
+            a.push_back(6070 + (i % 2));
+        }
+        SeriesDraft policy;
+        std::array<int32_t, 31> buf{};
+        for (size_t i = 1; i + buf.size() < a.size(); i += 1 + gen() % 11) {
+            const size_t len = 1 + gen() % buf.size();
+            const auto s = std::span(buf).first(len);
+            if (!policy.propose(std::span(a).first(i - 1), a[i - 1], zero, s)) continue;
+            check(std::equal(s.begin(), s.end(), a.begin() + i), "constant second differences");
+            ++checked;
+        }
+    }
+    check(checked > 10000, "changing increments across digit boundaries");
+    Tokens cubes, excessive, negative;
+    for (int i = 0; i < 48; ++i) {
+        for (auto* t : {&cubes, &excessive, &negative}) t->push_back(5100);
+        append_number(cubes, i * i * i, 0);
+        append_number(excessive, 1000000000 - 48 * 48 + i * i, 0);
+        append_number(negative, 48 * 48 - 1 - i * i, 4);
+    }
+    for (auto* t : {&cubes, &excessive, &negative}) {
+        t->push_back(5100);
+        check(!predict(engine, *t, t->size(), out), "reject a changing second difference or invalid next number");
+    }
+    std::printf("series: %zu quadratic continuations checked\n", checked);
+
     std::mt19937 rnd(907);
     for (int j = 0; j < 5000; ++j) {
         Tokens data(1 + rnd() % 900);

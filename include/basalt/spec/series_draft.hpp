@@ -25,12 +25,33 @@ class SeriesDraft {
         while (value >= 10) { value /= 10; ++n; }
         return n;
     }
-    static bool continues(Field a, Field b, Field c) {
+    static bool same_form(Field a, Field b, Field c) {
         if (a.number() != b.number() || b.number() != c.number()) return false;
         if (!a.number()) return a.value == b.value && b.value == c.value;
-        if ((int64_t) c.value - b.value != (int64_t) b.value - a.value) return false;
         if (a.digits == b.digits && b.digits == c.digits) return true;
         return length(a.value) == a.digits && length(b.value) == b.digits && length(c.value) == c.digits;
+    }
+
+    static int64_t curvature(Field a, Field b, Field c) {
+        return (int64_t) c.value - 2LL * b.value + a.value;
+    }
+
+    // A changing increment needs five complete observations of each field, including
+    // the same delimiters and padding. Compare adjacent second differences in reverse.
+    static bool quadratic(std::span<const Field> fields, int period) {
+        const int span = std::max(kEvidence, 5 * period);
+        if ((size_t) span > fields.size()) return false;
+        bool curved = false;
+        for (int i = 0; i < span - 3 * period; ++i) {
+            const Field a = fields[i + 3 * period], b = fields[i + 2 * period];
+            const Field c = fields[i + period], d = fields[i];
+            if (!same_form(a, b, c) || !same_form(b, c, d)) return false;
+            if (!d.number()) continue;
+            const int64_t change = curvature(b, c, d);
+            if (curvature(a, b, c) != change) return false;
+            curved |= change != 0;
+        }
+        return curved;
     }
 
 public:
@@ -93,10 +114,15 @@ public:
         if (used < kEvidence || numbers < 3) return false;
         for (int p = 2; p <= used / 3; ++p) {
             const int span = std::max(kEvidence, 3 * p);
-            bool varying = false, valid = true;
+            bool varying = false, valid = true, curve = false;
             for (int i = 0; i < span - 2 * p; ++i) {
                 const Field c = history[i], b = history[p + i], a = history[2 * p + i];
-                if (!continues(a, b, c)) { valid = false; break; }
+                if (!same_form(a, b, c)) { valid = false; break; }
+                if (c.number() && curvature(a, b, c) != 0) {
+                    curve = quadratic(std::span(history).first((size_t) used), p);
+                    valid = varying = curve;
+                    break;
+                }
                 varying |= c.number() && c.value != b.value;
             }
             if (!valid || !varying) continue;
@@ -111,7 +137,10 @@ public:
                 const int idx = p - 1 - step % p;
                 const Field c = history[idx], b = history[idx + p];
                 if (!c.number()) { put(c.value); continue; }
-                const int64_t next = c.value + ((int64_t) c.value - b.value) * (1 + step / p);
+                const int64_t ahead = 1 + step / p;
+                int64_t next = c.value + ((int64_t) c.value - b.value) * ahead;
+                if (curve)
+                    next += curvature(history[idx + 2 * p], b, c) * (ahead * (ahead + 1) / 2);
                 if (next < 0 || next > kLimit) { valid = false; break; }
                 const bool padded = c.digits > length(c.value) || b.digits > length(b.value);
                 int width = length(next);
