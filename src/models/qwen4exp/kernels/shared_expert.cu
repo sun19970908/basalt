@@ -99,6 +99,19 @@ __global__ void sigmoid_scale_rows_kernel(float* __restrict__ out, const float* 
 }
 
 constexpr bool fused_swiglu_q81_enabled() { return true; }
+// At this shape the paired matrix tiles finish beside the routed experts. A single
+// token keeps its small matrix-vector launch.
+bool shared_tiles(int n_tok, int64_t n_embd, int64_t n_ff, const void* input) {
+    return n_tok >= 2 && n_tok <= 16 && n_embd == 2048 && n_ff == 512 && ((uintptr_t) input & 15) == 0;
+}
+
+void shared_gate_up(const I8RowMat* m, const void* x, int n_embd, int n_tok, void* stream) {
+    if (shared_tiles(n_tok, n_embd, m[0].n_out, x) && (((uintptr_t) m[0].w | (uintptr_t) m[1].w) & 15) == 0)
+        native_i8row_tiles(m, 2, x, n_embd, n_tok, stream);
+    else
+        native_i8row_mmvq_multi(m, 2, x, n_embd, n_tok, stream);
+}
+
 // rows a shared_expert_multi call runs at once (the products' column cap); a chunk's down input takes its own rows of
 // x's q8_1 (n_ff <= n_embd)
 constexpr int kSharedMultiRows = 320;
@@ -106,6 +119,13 @@ constexpr int kSharedMultiRows = 320;
 // itself, the same bits), else the q8_1 kernel and the projection
 void swiglu_down(const NativeSharedWeights& nw, const float* gate, const float* up, float* out, int64_t n_ff,
                  int64_t n_embd, int n_tok, void* stream) {
+    if (nw.down_type == kNativeI8Row && n_tok <= 3 && shared_tiles(n_tok, n_embd, n_ff, nw.q8_1) &&
+        ((uintptr_t) nw.down_data & 15) == 0) {
+        const I8RowMat mat{nw.down_data, out, (int) n_embd};
+        native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
+        native_i8row_tiles(&mat, 1, nw.q8_1, (int) n_ff, n_tok, stream);
+        return;
+    }
     if (nw.down_type == kNativeI8Row && native_i8row_swiglu_down_supported((int) n_ff, n_tok, nw.down_data)) {
         native_i8row_swiglu_down(gate, up, nw.down_data, out, (int) n_ff, (int) n_embd, n_tok, stream);
         return;
@@ -141,7 +161,7 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
     const void* x_q8_1 = nw.q8_1;
     if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {   // gate and up in one launch
         const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
-        native_i8row_mmvq_multi(m, 2, x_q8_1, (int) n_embd, n_tok, stream);
+        shared_gate_up(m, x_q8_1, (int) n_embd, n_tok, stream);
     } else {
         native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
@@ -178,7 +198,7 @@ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* g
     cudaStream_t cs = (cudaStream_t) stream;
     if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {   // gate and up in one launch
         const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
-        native_i8row_mmvq_multi(m, 2, nw.q8_1, (int) n_embd, n_tok, stream);
+        shared_gate_up(m, nw.q8_1, (int) n_embd, n_tok, stream);
     } else {
     native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
     if (stream2 != nullptr) {

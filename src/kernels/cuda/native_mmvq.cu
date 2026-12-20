@@ -2560,12 +2560,23 @@ template<int CT, int CG, int RW> constexpr int kQcStageBytes = (8 * CT * CG + 16
 // a step, not once a fragment)
 template<int CT, int CG, int RW> constexpr int kQcSmemBytes = kQcStages<CT, CG> * kQcStageBytes<CT, CG, RW> + 4 * (8 * CT * CG + 16 * RW) * 4;
 
-template<int CT, int CG, int RW, int MT>
-__global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Q8Planes w, SegArgs a, int n_in, int ncols, float softcap) {
+// A second weight base for the gate and up products of the same activation rows.
+struct I8Pair {
+    const int8_t* gate;
+    const int8_t* up;
+};
+__device__ __forceinline__ Q8Planes q8p_select(Q8Planes w, const SegArgs&, int, int, int) { return w; }
+__device__ __forceinline__ Q8Planes q8p_select(I8Pair pair, const SegArgs& a, int b, int k, int n) {
+    const auto* m = b < a.end[0] ? pair.gate : pair.up;
+    return {m, nullptr, reinterpret_cast<const float*>(m + (size_t) n * k)};
+}
+template<int CT, int CG, int RW, int MT, typename Planes>
+__global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(Planes weights, SegArgs a, int n_in, int ncols, float softcap) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int NS = kQcStages<CT, CG>, ROWS = 16 * RW, COLS = 8 * CT * CG, SB = kQcStageBytes<CT, CG, RW>, NT = 32 * CG * RW / MT;
     extern __shared__ __align__(128) uint8_t qc_smem[];
     const SegPick p = seg_pick(a, int(blockIdx.y));
+    const Q8Planes w = q8p_select(weights, a, int(blockIdx.y), n_in, p.n_out);
     const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int nb = n_in / 32, steps = nb / 4;
     const int c0 = int(blockIdx.x) * COLS, nc = min(COLS, ncols - c0);
@@ -2842,18 +2853,18 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
     }
 }
 
-template<int CT, int CG, int RW, int MT>
-void launch_q8p_chain_as(Q8Planes w, const SegArgs& a, int tiles, int n_in, int ncols, cudaStream_t s, float softcap) {
+template<int CT, int CG, int RW, int MT, typename Planes>
+void launch_q8p_chain_as(Planes w, const SegArgs& a, int tiles, int n_in, int ncols, cudaStream_t s, float softcap) {
     static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
     int dev = 0;
     cudaGetDevice(&dev);
     if (!raised[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(native_q8p_chain_kernel<CT, CG, RW, MT>, cudaFuncAttributeMaxDynamicSharedMemorySize, kQcSmemBytes<CT, CG, RW>) != cudaSuccess)
+        if (cudaFuncSetAttribute(native_q8p_chain_kernel<CT, CG, RW, MT, Planes>, cudaFuncAttributeMaxDynamicSharedMemorySize, kQcSmemBytes<CT, CG, RW>) != cudaSuccess)
             throw std::runtime_error("native MMVQ: shared-memory opt-in failed");
         raised[dev].store(true, std::memory_order_release);
     }
     constexpr int COLS = 8 * CT * CG;
-    launch_pdl(native_q8p_chain_kernel<CT, CG, RW, MT>, dim3(unsigned((ncols + COLS - 1) / COLS), unsigned(tiles)), dim3(32 * CG * RW / MT),
+    launch_pdl(native_q8p_chain_kernel<CT, CG, RW, MT, Planes>, dim3(unsigned((ncols + COLS - 1) / COLS), unsigned(tiles)), dim3(32 * CG * RW / MT),
                kQcSmemBytes<CT, CG, RW>, s, w, a, n_in, ncols, softcap);
 }
 
@@ -2950,6 +2961,35 @@ void native_q8_planes_mmvq_segments(const void* planes, int total_rows, const Q8
         xs[i] = static_cast<const Q81Block*>(seg.x[i]);
     }
     launch_q8p_chain(w, seg.row0, seg.n_out, xs, seg.y, seg.n, n_in, ncols, static_cast<cudaStream_t>(stream), 0.0f);
+    launch_check();
+}
+
+// The small shared projections have only a few rows of activations. Use the same
+// integer products and four accumulation chains as a single column, with one grid
+// spanning both matrices.
+void native_i8row_tiles(const I8RowMat* m, int count, const void* xq, int k, int t, void* stream) {
+    if (!m || count < 1 || count > 2 || k <= 0 || k % 256 || t < 1 || t > 16 || ((uintptr_t) xq & 15) != 0)
+        throw std::invalid_argument("native_i8row_tiles: invalid shape or unaligned input");
+    validate_pointer(xq);
+    validate_stream(stream);
+    SegArgs a{};
+    int end = 0;
+    for (int i = 0; i < count; ++i) {
+        const auto& v = m[i];
+        validate_pointer(v.w);
+        validate_pointer(v.y);
+        if (v.n_out <= 0 || ((uintptr_t) v.w & 15) != 0)
+            throw std::invalid_argument("native_i8row_tiles: empty or unaligned matrix");
+        end += 1 + (v.n_out - 1) / 32;
+        a.end[i] = end;
+        a.x[i] = static_cast<const Q81Block*>(xq);
+        a.y[i] = v.y;
+        a.n_out[i] = v.n_out;
+    }
+    const I8Pair pair{static_cast<const int8_t*>(m[0].w), static_cast<const int8_t*>(m[count - 1].w)};
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (t <= 8) launch_q8p_chain_as<1, 1, 2, 1>(pair, a, end, k, t, s, 0.0f);
+    else launch_q8p_chain_as<2, 1, 2, 1>(pair, a, end, k, t, s, 0.0f);
     launch_check();
 }
 

@@ -88,6 +88,9 @@ struct I8RowMat {
     float* y;
     int n_out;
 };
+/// One or two int8 matrices over the same Q8_1 columns, in 32-row tiles. Inputs and weights
+/// must be 16-byte aligned. Supports 1 to 16 columns and a multiple of 256 input elements.
+void native_i8row_tiles(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream);
 void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream);
 void native_i8row_mmvq_segments(const void* weights, int total_rows, const Q80Segments& seg, int n_in, int ncols,
                                 void* stream);
