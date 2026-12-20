@@ -177,7 +177,12 @@ public:
     /// The bytes of the device arena init carved.
     uint64_t arena_held() const { return arena_held_; }
     static constexpr int kSoloGraphCap = basalt::kernels::kDecMaxT;
-    /// The rows of one solo window (a single sequence's): the graphs of those are captured for 1..solo_max_t().
+    /// With a wide copy window only the ordinary widths and the full copy width need graphs.
+    void set_wide_copies(bool on) { wide_copies_ = on; }
+    bool wide_copies() const { return wide_copies_; }
+    bool solo_width(int t) const {
+        return !wide_copies_ || t <= basalt::kernels::kVerifySegMaxT || t == solo_max_t();
+    }
     int solo_max_t() const { return max_t_ < solo_cap_ ? max_t_ : solo_cap_; }
     /// The rows of a batch window the device-planned MoE tail holds (0: the tail is off; a window of more rows plans its
     /// experts on the host).
@@ -709,6 +714,7 @@ private:
     cudaEvent_t ev_ple_fork_ = nullptr, ev_ple_join_ = nullptr;
     bool ple_side_[2] = {};          // the window's graph computes them there (the host raises h_flag_[8] with the rows), per graph variant (exec_, exec_nr_)
     int solo_cap_ = basalt::kernels::kVerifySegMaxT;
+    bool wide_copies_ = false;
     cudaGraphExec_t exec_[kSoloGraphCap + 1] = {};
     cudaGraphExec_t exec_nr_[kSoloGraphCap + 1] = {};   // the doorbell variant of a stage that is all-resident otherwise
     cudaGraphExec_t exec_tree_[kSoloGraphCap + 1] = {};

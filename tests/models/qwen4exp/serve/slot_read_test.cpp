@@ -1,3 +1,4 @@
+#include "models/qwen4exp/serve/copy_window.hpp"
 #include "models/qwen4exp/serve/slot_read.hpp"
 
 #include <cstdint>
@@ -7,6 +8,17 @@
 // Model the row address at capture time, not the contents of the position table.
 // A window supplies the slot offset in its index; prompt kernels supply only the cell.
 int main() {
+    using basalt::models::qwen4exp::serve::copy_tail;
+    for (int n = 1; n <= 4096; ++n) {
+        const int tail = copy_tail(n, 8, 16);
+        const int prefix = n - tail;
+        if (tail < 1 || (tail > 8 && tail != 16) || prefix < 0 || prefix % 8 ||
+            prefix / 16 + (prefix % 16 != 0) + 1 > (n + 7) / 8 || copy_tail(n, 8, 8) != 1) {
+            std::fprintf(stderr, "bad prompt split: %d into %d and %d\n", n, prefix, tail);
+            return 1;
+        }
+    }
+    std::puts("prompt windows: 4096 lengths passed");
     constexpr int offset = 64, cell = 7;
     for (int window : {0, 1}) for (int own : {0, 1}) for (int success : {0, 1}) {
         int base = 0, selections = 0, windows = 0, prompts = 0, row = -1;

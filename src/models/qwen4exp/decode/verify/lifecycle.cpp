@@ -401,10 +401,15 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         gdn_in_place_ = basalt::core::exp_flag("gdn_in_place", 1) != 0;
         mid_rec_flags_ = basalt::core::exp_flag("mid_rec_flags", 0) != 0;
         if (g.n_embd == 2048 && lb_ == 0 && le_ >= g.n_layers && peer_ == nullptr && xpeers_.empty()) {
-            int want = (int) basalt::core::exp_flag("solo_max_t", 8);
+            const bool copy_rows = wide_copies_ && max_t_ >= kSoloGraphCap && sms == 36 &&
+                                   basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape;
+            int want = (int) basalt::core::exp_flag("solo_max_t", copy_rows ? kSoloGraphCap : basalt::kernels::kVerifySegMaxT);
             if (basalt::core::exp_flag("df2_tree", 1) != 0)
                 want = std::max(want, (int) basalt::core::exp_flag("df2_tree_nodes", 8));
             solo_cap_ = std::clamp(want, basalt::kernels::kVerifySegMaxT, kSoloGraphCap);
+            wide_copies_ = copy_rows && solo_cap_ == kSoloGraphCap;
+        } else {
+            wide_copies_ = false;
         }
     }
     if (!basalt::kernels::gdn_commit_lazy_none(commit_ctl_) ||

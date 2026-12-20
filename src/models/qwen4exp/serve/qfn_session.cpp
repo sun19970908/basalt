@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/qfn_session.cpp - a slot as a session of the shared engine: its windows on the verifier, its kept
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
+#include "copy_window.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -68,6 +69,17 @@ int QfnSession::batch_rows() const {
 }
 bool QfnSession::timed_windows() const { return basalt::core::exp_flag("timed_win", 1) != 0; }
 int QfnSession::max_window() const { return e_.solo() ? (e_.mtp_on || e_.df_on ? e_.S : 1) : e_.batch_spec ? e_.S : 1; }
+int QfnSession::solo_copy_window() const {
+    const int n = max_window();
+    return e_.ver.wide_copies() && n == basalt::kernels::kVerifySegMaxT ? e_.ver.solo_max_t() : n;
+}
+int QfnSession::window_limit(int64_t) const {
+    return e_.ver.wide_copies() && !solo_now() ? max_window() : 0;
+}
+int QfnSession::solo_prompt_tail(int64_t rows) const {
+    if (rows - 1 > e_.o.short_read || !e_.ver.wide_copies() || e_.read_others_) return 1;
+    return copy_tail(rows, max_window(), solo_copy_window());
+}
 int64_t QfnSession::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& QfnSession::batch_shared() { return e_.slot_shared; }
 cudaStream_t QfnSession::batch_stream() const { return e_.ver.stream(); }

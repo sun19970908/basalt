@@ -34,6 +34,9 @@ public:
     basalt::model::Result round_begin(int running) override;
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
     int max_window() const override;
+    int solo_copy_window() const override;
+    int solo_prompt_tail(int64_t rows) const override;
+    int window_limit(int64_t) const override;
     int own_window(const float* chance, int n) const override;
     bool copy_drafts() const override { return max_window() > 1; }   // a window of one row has nothing to copy
     basalt::model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;

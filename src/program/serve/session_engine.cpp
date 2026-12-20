@@ -1353,7 +1353,11 @@ public:
             std::fflush(draft_log_);
         }
     }
-    int max_window() const { return rt_.session().max_window(); }
+    int max_window() const {
+        const bool plain = rt_.sfx && ppl == nullptr && (!in_slot || solo_req) && !script_guard.on &&
+                           (gguard == nullptr || !gguard->on()) && req_logprobs < 0;
+        return plain ? rt_.session().solo_copy_window() : rt_.session().max_window();
+    }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
     int draft_window() {
         if (n_draft_ > 0 && conf_[0] > 1.5f)
@@ -1373,8 +1377,18 @@ public:
         if (!rt_.sfx || first_window || ppl != nullptr) return;
         const int most = (int) std::min<int64_t>(max_window(), most_rows());
         if (most < 2) return;
-        const int k = rt_.sfx->propose(most - 1, sbuf_.data());
+        const int proposed = rt_.sfx->propose(most - 1, sbuf_.data());
         sfx_match = rt_.sfx->last_match();
+        const int neural = rt_.session().max_window();
+        // Only extend a copy when the neural draft was skipped. Recheck after the emitted rows
+        // reached the index. Every proposed token still goes through the target verifier.
+        if (n_draft_ == 0 && proposed >= neural && proposed + 1 == max_window() &&
+            rt_.policy->skip_neural(proposed, sfx_match)) {
+            T = proposed + 1;
+            from_sfx = true;
+            return;
+        }
+        const int k = std::min(proposed, neural - 1);
         const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
         const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
         if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
@@ -1422,7 +1436,7 @@ public:
         return 1;
     }
     int32_t* history_stage() {
-        history_.resize((size_t) std::max<int64_t>({(int64_t) max_verify_window(), (int64_t) rt_.session().prompt_fold_window(), n - fold_p0}) * hist_n);
+        history_.resize((size_t) std::max<int64_t>({max_window(), max_verify_window(), rt_.session().prompt_fold_window(), n - fold_p0}) * hist_n);
         return history_.data();
     }
     void upload_history(int) {}
@@ -1515,7 +1529,8 @@ public:
                 return true;
             }
         }
-        const int n = drafts_ahead(T, max_window());
+        const int neural = rt_.session().max_window();
+        const int n = drafts_ahead(std::min(T, neural), neural);
         bool hooked = false;
         const std::function<void()> hook = [&] { hooked = true; after_launch(); };
         rt_.session().set_draft_launch_hook(&hook);
@@ -1530,18 +1545,18 @@ public:
         // room for every draft the session makes (a block drafter may make more than asked, the policy picks); a draft
         // no window can hold need not be made, but a lookup proposal is matched against the first
         const auto need = [this](const float* c, int j, int m) { return (j == 0 && rt_.sfx) || rt_.policy->may_verify(c, j, m); };
-        if (basalt::model::Result r = rt_.session().draft_end(drafts_.data(), conf_.data(), max_window() - 1, n_draft_, need); !r.ok()) {
+        if (basalt::model::Result r = rt_.session().draft_end(drafts_.data(), conf_.data(), neural - 1, n_draft_, need); !r.ok()) {
             runtime_.err = r.message;
             return false;
         }
         // Hybrid drafter -> suffix continuation: when confident drafts re-enter verbatim prompt text after an edit,
-        // extend the window up to max_window() - 1 using the suffix index.
-        if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1) {
+        // extend the window up to neural - 1 using the suffix index.
+        if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < neural - 1) {
             double joint = 1.0;
             for (int i = 0; i < n_draft_; ++i) joint *= (double) conf_[(size_t) i];
             if (joint >= 0.60) {
                 int tail_match = 0;
-                const int ext = rt_.sfx->propose_after(drafts_.data(), (size_t) n_draft_, max_window() - 1 - n_draft_,
+                const int ext = rt_.sfx->propose_after(drafts_.data(), (size_t) n_draft_, neural - 1 - n_draft_,
                                                        drafts_.data() + n_draft_, &tail_match);
                 if (ext > 0 && tail_match >= 6) {
                     const float q = (float) rt_.policy->lookup_rate(tail_match);
@@ -2010,6 +2025,17 @@ Flow SessionRequest::read_to(int64_t to) {
     }
     if (at == read_from)
         for (next_block_ = 0; next_block_ < blocks_.size() && blocks_[next_block_].at < at;) ++next_block_;
+    // Keep the last partial text window for the first draw. Do not cross checkpoints, mix
+    // media, defer a batch admission or shift per-row histories.
+    if (to == n - 1 && to > at && !batch_first && runtime_.admit_slot < 0 && !rt_.batch_running() &&
+        blocks_.empty() && !part_checkpoint(to) && !hist_n && max_new > 0 && !req_bias_present &&
+        max_window() > rt_.session().max_window()) {
+        const int tail = rt_.session().solo_prompt_tail(n - at);
+        if (tail > 1 && tail <= max_window() && tail <= n - at) {
+            to = fold_p0 = n - tail;
+            if (to == at) return Flow::proceed;
+        }
+    }
     const int fw = rt_.session().prompt_fold_window();
     if (fw > 1 && to == n - 1 && to > at && to - at <= kWindowReadMax && next_block_ >= blocks_.size() && ppl == nullptr) {
         // the slot reads it in the batch windows, its turn checkpoint after them; slot 0 too, being the solo session
