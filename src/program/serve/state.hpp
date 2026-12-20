@@ -30,6 +30,7 @@
 #include "basalt/program/ppl_gate.hpp"
 #include "basalt/program/tokenizer.hpp"
 #include "basalt/spec/draft_policy.hpp"
+#include "basalt/spec/series_draft.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
 
 #include <cuda_runtime.h>
@@ -440,6 +441,8 @@ public:
         float dprob[basalt::spec::DraftPolicy::kMaxT] = {};
         int n_dr = 0;
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
+        basalt::spec::SeriesDraft series;
+        int series_rows = 0;   // pending proposal size including the anchor, cleared at the next accept
         int32_t sbuf[basalt::spec::DraftPolicy::kMaxT] = {};
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
@@ -494,6 +497,7 @@ public:
     std::unique_ptr<SplitPipe, SplitPipeDeleter> split_pipe_{};
     /// The batch windows' draft policy, which the runtime sets up, and each slot's sampling (slot_set_sampling).
     std::optional<basalt::spec::DraftPolicy> bpolicy{};
+    int32_t series_zero = -1;
     int64_t gp_rounds_ = 0;
     GroupPolicy gpolicy{};   ///< how a round's windows are cut into groups, from the windows' measured cost
     SpecPolicy spolicy{};    ///< whether a round's slots draft, from the rounds' measured tokens a ms

@@ -1279,7 +1279,6 @@ public:
     /// Prompt lookup (--suffix-draft) for a model whose sessions take copied drafts: the solo request's history.
     bool lookup_on() const { return o.suffix_draft > 0 && sessions_[0]->copy_drafts(); }
     std::optional<basalt::spec::SuffixDrafter> sfx;
-    int32_t series_zero = -1;
     /// --draft-log FILE, opened once.
     FILE* draft_log() {
         static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a");
@@ -1551,7 +1550,9 @@ public:
         // Never use prompt tokens, discarded drafts or an earlier request as series evidence.
         // The commit already holds the verified input rows. The last emitted token is the next anchor.
         const int width = max_window();
-        if (req_sp.greedy && rt_.series_zero >= 0 && width > neural && a >= e0 &&
+        // No drawn draft distribution is attached to a lookup. A sampled request uses the
+        // target's own draw at each position, exactly as it does for a verbatim copy.
+        if (rt_.series_zero >= 0 && width > neural && a >= e0 &&
             width == (int) sbuf_.size() && n >= 0 && (size_t) n <= consumed.size() &&
             max_new - produced_n - (a - e0 + 1) >= width && p + a + 1 + width <= runtime_.o.max_context &&
             series_.propose(std::span<const int32_t>(consumed).subspan((size_t) n), outv[(size_t) a],
@@ -1829,7 +1830,7 @@ basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions, basa
 bool SessionRuntime::swap_in(int b) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
-    const int64_t want = std::min<int64_t>(sl.p + s.max_window(), o.max_context);
+    const int64_t want = std::min<int64_t>(sl.p + std::max(s.max_window(), sl.series_rows), o.max_context);
     // idle conversations leave VRAM for it first (pool_back), as for any running slot
     if (pool_back(b, want, true).status == basalt::model::Status::Refused) return false;
     basalt::model::Result r = s.restore_cells(sl.swap, sl.p);
@@ -1906,7 +1907,8 @@ bool SessionRuntime::next_batch_window() {
             pool_ready_[(size_t) b] = 0;
             continue;
         }
-        const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
+        const int rows = std::max(sessions_[(size_t) b]->max_window(), sl.series_rows);
+        const int64_t want = std::min<int64_t>(sl.p + rows, o.max_context);
         basalt::model::Result r = pool_back(b, want, true);
         // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
         for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && it != order.rend() && *it != b; ++it) {

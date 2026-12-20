@@ -29,6 +29,7 @@ static bool draft_cost_on() {
 // A slot's window of one round: what it feeds, what it drew, and the penalty history rows of its draws.
 struct SlotWin {
     int T = 1;
+    bool from_series = false;
     bool from_sfx = false;   // the drafts are a lookup proposal behind a match of `match` tokens
     bool from_grammar = false;   // the drafts were pruned or extended by the request's grammar
     int n_neural = 0;            // leading drafts in win[1..n_neural] that came from the neural drafter
@@ -61,6 +62,7 @@ struct SlotWin {
 void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = slot_session(b);
+    w.from_series = false;
     w.reading = !sl.pend.empty();
     if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
         w.T = (int) std::min<int64_t>((int64_t) s.max_window(), (int64_t) sl.pend.size());
@@ -90,7 +92,14 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.from_grammar = false;
     w.n_neural = 0;
     w.match = 0;
-    if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
+    // A second slot may have joined, or the planner may call again with a smaller share.
+    // A series is usable only intact and only with this slot alone on the solo verifier.
+    if (lone_round && sl.series_rows > 0 && sl.series_rows == s.solo_copy_window() &&
+        sl.series_rows <= limit && sl.series_rows <= slot_context(b) - sl.p &&
+        (own_limit <= 0 || sl.series_rows <= own_limit)) {
+        w.T = sl.series_rows;
+        w.from_series = w.from_sfx = true;
+    } else if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
         const int k = sl.sfx->propose(most - 1, sl.sbuf);
         w.match = sl.sfx->last_match();
         const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
@@ -335,12 +344,24 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     w.a = a;
     w.line = line;
     w.fin = fin;
-    w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
+    if (w.from_series) sl.series.feedback(a, T - 1);
+    sl.series_rows = 0;
+    w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(std::min(T, s.max_window()), s.max_window()) : 0;
     // a lone slot as the solo loop: no drafter pass when prompt lookup already holds a long, reliable match at the new tail
     if (w.want > 0 && sl.sfx && lone_round) {
         const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf);
         const int m = sl.sfx->last_match();
         if (bpolicy->skip_neural(k, m)) w.want = 0;
+        const int width = s.solo_copy_window();
+        if (w.want > 0 && series_zero >= 0 && width > s.max_window() &&
+            width <= (int) std::size(sl.sbuf) && sl.produced > 0 && (size_t) (sl.produced - 1) <= sl.ids.size() &&
+            sl.max_new - sl.produced >= width && ctx - sl.p >= width && sl.lp_top < 0 &&
+            !sl.script_guard.on && !sl.guard && s.window_limit(sl.p) == 0 &&
+            sl.series.propose(std::span<const int32_t>(sl.ids).last((size_t) (sl.produced - 1)), sl.x, series_zero,
+                              std::span<int32_t>(sl.sbuf).first((size_t) width - 1))) {
+            sl.series_rows = width;
+            w.want = 0;
+        }
     }
     w.drafting = false;
     return true;
@@ -436,7 +457,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
                 }
             }
         }
-        if (w.solo) {
+        if (w.solo && !w.from_series) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
             if (!w.from_grammar) {
                 if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
