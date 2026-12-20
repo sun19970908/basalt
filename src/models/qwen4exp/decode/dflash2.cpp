@@ -288,6 +288,9 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
                      table_bytes % 256 == 0 && cut[0] + table_bytes <= cut[1];
     if (shortlist) {
         if (!dflash2_read_list(vocab_, sel_rows_, c_.top_k, listed, err)) return false;
+        // Candidate pairs for the added tier draw from the same resident codebook as base rows.
+        auto extra = dflash2_extended(vocab_, sel_rows_, listed);
+        if (!extra.empty()) listed = std::move(extra);
         if (!map_selector_codebooks(pred_data, succ_data, table_bytes)) {
             basalt::log::warn("basalt dflash2", "selector codebooks could not be mapped; using device tables");
             shortlist = false;
