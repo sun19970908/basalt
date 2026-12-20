@@ -440,7 +440,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     rings_.assign((size_t) std::max(sessions, 1), std::vector<Ring>((size_t) c_.layers));
     from_.assign(rings_.size(), 0);
     clear_draft_graphs();
-    draft_gexec_.assign(rings_.size(), nullptr);
+    draft_gexec_.assign(2 * rings_.size(), nullptr);
     draft_graph_off_ = false;
     if (!rings_for(0, err)) return false;
     const int B = c_.block;
@@ -584,7 +584,9 @@ uint64_t Dflash2Drafter::bind_bytes(const NativeHead& head, int64_t n_vocab) con
         if (dflash2_head_mode(vocab_.empty() ? 0 : vocab_.size()) == Dflash2Head::Listed &&
             dflash2_read_list(vocab_, n_vocab, c_.top_k, base, err)) {
             const int64_t rows = listed_rows((int64_t) base.size());
-            return kernels::head_topk::scratch_bytes(rows, rows_max_) + (uint64_t) rows * 4;
+            const auto extra = dflash2_extended(vocab_, n_vocab, base);
+            const int64_t wide = extra.empty() ? 0 : listed_rows((int64_t) extra.size());
+            return kernels::head_topk::scratch_bytes(std::max(rows, wide), rows_max_) + (uint64_t) (rows + wide) * 4;
         }
         return kernels::head_topk::scratch_bytes(n_vocab, rows_max_);
     }
@@ -602,6 +604,9 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     head_ = head;
     mask_x_set_ = false;   // the mask rows again from the embedding bound now
     n_vocab_ = n_vocab;
+    extended_map_ = nullptr;
+    added_.clear();
+    coverage_.assign(rings_.size(), {});
     bool ok = true;
     const int B = c_.block;
     if (head->i8() != nullptr && n_embd_ == kernels::head_topk::kHidden && c_.top_k <= kernels::head_topk::kTop) {
@@ -613,8 +618,12 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
             if (!dflash2_read_list(vocab_, n_vocab, c_.top_k, base, err)) return false;
             n_base_ = (int64_t) base.size();
             n_rows_ = listed_rows(n_base_);
-            map_ = (int32_t*) dev((size_t) n_rows_ * 4, ok);
-            if (ok && cudaHostAlloc((void**) &h_stage_, (size_t) Dflash2CtxRows::kRows * 4, cudaHostAllocDefault) != cudaSuccess) {
+            const auto extra = dflash2_extended(vocab_, n_vocab, base);
+            extended_base_ = (int64_t) extra.size();
+            extended_rows_ = extra.empty() ? 0 : listed_rows(extended_base_);
+            map_ = (int32_t*) dev((size_t) (n_rows_ + extended_rows_) * 4, ok);
+            const size_t stage_rows = (size_t) Dflash2CtxRows::kRows * (extra.empty() ? 1 : 2);
+            if (ok && cudaHostAlloc((void**) &h_stage_, stage_rows * 4, cudaHostAllocDefault) != cudaSuccess) {
                 h_stage_ = nullptr;
                 ok = false;
             }
@@ -630,6 +639,19 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
                 return false;
             }
             scored = n_rows_;
+            if (!extra.empty()) {
+                extended_map_ = map_ + n_rows_;
+                added_.assign((size_t) n_vocab, 0);
+                for (int32_t t : extra) added_[(size_t) t] = 1;
+                for (int32_t t : base) added_[(size_t) t] = 0;
+                if (cudaMemcpy(extended_map_, extra.data(), extra.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+                    cudaMemset(extended_map_ + extended_base_, 0xff, (size_t) (extended_rows_ - extended_base_) * 4) != cudaSuccess) {
+                    err = "dflash2: the extended draft vocabulary upload failed";
+                    return false;
+                }
+                scored = extended_rows_;
+                basalt::log::info("basalt dflash2", "extended draft head over %lld tokens", (long long) extended_base_);
+            }
             basalt::log::info("basalt dflash2", "draft head over %lld listed tokens and %lld context rows", (long long) n_base_,
                               (long long) Dflash2CtxRows::kRows);
         }
@@ -672,6 +694,18 @@ bool Dflash2Drafter::ctx_send(const int32_t* anchors, int n, cudaStream_t s, std
     for (int k = 0; k < u.spans; ++k)
         ok = ok && cudaMemcpyAsync(map_ + n_base_ + u.first[k], h_stage_ + u.first[k], (size_t) u.n[k] * 4, cudaMemcpyHostToDevice,
                                    s) == cudaSuccess;
+    // Both maps see the same context ring. Hide rows already scored in the added tier so a
+    // token can never occur twice in the candidate distribution. One event protects both copies.
+    if (extended_map_ != nullptr) {
+        int32_t* dst = h_stage_ + Dflash2CtxRows::kRows;
+        for (int k = 0; k < u.spans; ++k) {
+            const int64_t first = u.first[k];
+            for (int64_t i = first; i < first + u.n[k]; ++i)
+                dst[i] = is_added(h_stage_[i]) ? -1 : h_stage_[i];
+            ok = ok && cudaMemcpyAsync(extended_map_ + extended_base_ + first, dst + first, (size_t) u.n[k] * 4,
+                                       cudaMemcpyHostToDevice, s) == cudaSuccess;
+        }
+    }
     if (!ok || cudaEventRecord(stage_done_, s) != cudaSuccess) {
         // a queued copy may still read the staging: it is free again only once the stream has drained
         (void) cudaGetLastError();
@@ -915,7 +949,7 @@ bool Dflash2Drafter::ensure_mask_rows(cudaStream_t s, std::string& err) {
 void Dflash2Drafter::record_draft_body(int sess, const int32_t* pos3, const int32_t* pos_dev, const int32_t* min_pos_dev,
                                        const kernels::CandidateDraw* draw_dev, int64_t pos_host, int64_t min_pos_host,
                                        const kernels::CandidateDraw& draw_host, bool pdl_on, cudaStream_t s,
-                                       const float* tree_inv_temp_dev) {
+                                       const float* tree_inv_temp_dev, bool extended) {
     const int B = c_.block, D1 = B - 1;
     const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim;
     const int groups = (int) (N / c_.conv_group);
@@ -1016,8 +1050,9 @@ void Dflash2Drafter::record_draft_body(int sess, const int32_t* pos3, const int3
                            ? (basalt::core::exp_flag("df2_head_hi4", 0) != 0 ? 1
                               : (basalt::core::exp_flag("df2_head_hi6", 1) != 0 ? 3 : 2))
                            : 0;
-        kernels::head_topk::run(static_cast<const uint16_t*>(act_), D1, D1, D1, i8_codes_, i8_scales_, map_,
-                                map_ != nullptr ? n_rows_ : n_vocab_, lp_, kernels::kLogprobStride, topk_scr_, s, pm);
+        kernels::head_topk::run(static_cast<const uint16_t*>(act_), D1, D1, D1, i8_codes_, i8_scales_,
+                                extended ? extended_map_ : map_, extended ? extended_rows_ : (map_ ? n_rows_ : n_vocab_),
+                                lp_, kernels::kLogprobStride, topk_scr_, s, pm);
     } else {
         kernels::native_quantize_q8_1(xn_, hq_, (int) N, D1, s);
         head_logits(hq_, D1, s);
@@ -1043,7 +1078,7 @@ void Dflash2Drafter::record_draft_body(int sess, const int32_t* pos3, const int3
     if (tree_on) cudaMemcpyAsync(h_dtree_, dtree_, sizeof(kernels::DraftTree), cudaMemcpyDeviceToHost, s);
 }
 
-bool Dflash2Drafter::capture_draft_graph(int sess, std::string& err) {
+bool Dflash2Drafter::capture_draft_graph(int sess, std::string& err, bool extended) {
     if (draft_graph_off_ || own_ == nullptr || head_ == nullptr || !has_rings(sess)) return false;
     if (!ensure_mask_rows(own_, err)) return false;
     const int B = c_.block;
@@ -1060,7 +1095,7 @@ bool Dflash2Drafter::capture_draft_graph(int sess, std::string& err) {
         cudaMemcpyAsync(tok_, h_meta_, (size_t) (4 + 3 * B) * 4, cudaMemcpyHostToDevice, own_);
         cudaMemcpyAsync(d_draws_, h_draws_, sizeof(kernels::CandidateDraw), cudaMemcpyHostToDevice, own_);
         record_draft_body(sess, pos3, pos_dev, min_pos_dev, d_draws_, 0, 0, zero_draw, pdl_on, own_,
-                          reinterpret_cast<const float*>(tok_ + 3 + 3 * B));
+                          reinterpret_cast<const float*>(tok_ + 3 + 3 * B), extended);
         pdl_n = kernels::pdl_count();
         cudaGraph_t graph = nullptr;
         const cudaError_t ce = cudaStreamEndCapture(own_, &graph);
@@ -1084,7 +1119,7 @@ bool Dflash2Drafter::capture_draft_graph(int sess, std::string& err) {
             (void) cudaGetLastError();
             return false;
         }
-        draft_gexec_[(size_t) sess] = exec;
+        draft_graph(sess, extended) = exec;
         return true;
     };
     long pdl_n = 0;
@@ -1130,13 +1165,14 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     // a window keeps drafts (scored tokens), then the anchor: the one kept token the rows may lack
     if (map_ != nullptr && !ctx_send(&anchor, 1, s, err)) return false;
     const bool pos_fits = pos >= 0 && pos <= (int64_t) INT_MAX - B && min_pos >= 0 && min_pos <= pos;
+    const bool extended = extended_map_ && coverage_[(size_t) sess].observe(pos, B, is_added(anchor));
     if (!draft_graph_off_ && pos_fits) {
-        if (draft_gexec_[(size_t) sess] == nullptr) {
+        if (draft_graph(sess, extended) == nullptr) {
             std::string cerr;
-            (void) capture_draft_graph(sess, cerr);
+            (void) capture_draft_graph(sess, cerr, extended);
         }
-        if (draft_gexec_[(size_t) sess] != nullptr) {
-            if (cudaGraphLaunch(draft_gexec_[(size_t) sess], s) != cudaSuccess) {
+        if (draft_graph(sess, extended) != nullptr) {
+            if (cudaGraphLaunch(draft_graph(sess, extended), s) != cudaSuccess) {
                 err = "dflash2: draft graph launch failed on the device";
                 return false;
             }
@@ -1148,7 +1184,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     if (!ensure_mask_rows(s, err)) return false;
     cudaMemcpyAsync(tok_, h_meta_, (size_t) (4 + 3 * B) * 4, cudaMemcpyHostToDevice, s);
     record_draft_body(sess, tok_ + 1, nullptr, nullptr, nullptr, pos, min_pos, draw, kernels::pdl_requested(), s,
-                      reinterpret_cast<const float*>(tok_ + 3 + 3 * B));
+                      reinterpret_cast<const float*>(tok_ + 3 + 3 * B), extended);
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: draft failed on the device"; return false; }
     ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ++rounds;

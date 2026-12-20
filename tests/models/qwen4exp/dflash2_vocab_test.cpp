@@ -220,6 +220,22 @@ static void rows() {
 int main() {
     std::printf("qwen4exp_dflash2_vocab_test:\n");
     lists();
+    {
+        DraftCoverage r;
+        check(!r.observe(5, 8, true) && !r.observe(8, 8, false) && r.observe(10, 8, true),
+              "two recent added anchors select the extended head");
+        for (int p = 11; p <= 17; ++p) r.observe(p, 8, false);
+        check(!r.observe(18, 8, false), "older anchors expire");
+        check(!r.observe(19, 8, true) && !r.observe(19, 8, true) && !r.observe(40, 8, true),
+              "a reused slot and a new prompt reset coverage");
+        std::vector<int32_t> base = {1, 3, 7};
+        auto load = [&](const std::vector<int32_t>& v) {
+            return dflash2_extended(FileRange(fixture("tier", v)), 12, base);
+        };
+        check(load({1, 3, 7, 0, 5, 8}) == std::vector<int32_t>({0, 1, 3, 5, 7, 8}), "disjoint tiers merge in order");
+        check(load(base).empty() && load({1, 3, 7, 3}).empty() && load({1, 3, 7, 4, 2}).empty() &&
+              load({1, 3, 7, -1}).empty() && load({1, 3, 7, 0, 12}).empty(), "invalid or missing tiers keep the base");
+    }
     rows();
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

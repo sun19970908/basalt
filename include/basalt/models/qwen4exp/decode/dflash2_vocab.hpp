@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -51,6 +52,37 @@ inline bool dflash2_read_list(const FileRange& r, int64_t n_vocab, int top_k, st
     base = std::move(ids);
     return true;
 }
+
+// The optional second tier is stored in id order after the first descent. Keep the base intact
+// when it is absent or malformed. Only the drafter sees these rows, never the target head.
+inline std::vector<int32_t> dflash2_extended(const FileRange& r, int64_t nv, const std::vector<int32_t>& base) {
+    constexpr size_t limit = 81920;
+    const size_t n = std::min(limit, (size_t) (r.size() / sizeof(int32_t)));
+    if (n <= base.size()) return {};
+    std::vector<int32_t> ids = base;
+    ids.resize(n);
+    std::string why;
+    if (!read_range_at(r, base.size() * sizeof(int32_t), ids.data() + base.size(),
+                       (n - base.size()) * sizeof(int32_t), why)) return {};
+    const auto split = ids.begin() + (std::ptrdiff_t) base.size();
+    if (!std::is_sorted(split, ids.end())) return {};
+    std::inplace_merge(ids.begin(), split, ids.end());
+    if (ids.front() < 0 || ids.back() >= nv || std::adjacent_find(ids.begin(), ids.end()) != ids.end()) return {};
+    return ids;
+}
+
+struct DraftCoverage {
+    int64_t last = -1;
+    uint8_t recent = 0;
+
+    // Two or more added-tier anchors among the last eight drafts justify the wider head.
+    bool observe(int64_t pos, int block, bool added) {
+        if (last < 0 || pos <= last || pos - last > block) recent = 0;
+        last = pos;
+        recent = (uint8_t) ((recent << 1) | (added ? 1 : 0));
+        return (recent & (recent - 1)) != 0;
+    }
+};
 
 /// The context rows after the listed ones: tokens the list lacks that the conversations used, the oldest replaced
 /// first.  The ring is the host's; `stage` copies its rows into a staging buffer the device copies from, and the

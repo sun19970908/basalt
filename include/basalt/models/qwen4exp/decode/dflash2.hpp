@@ -177,8 +177,11 @@ private:
     void record_draft_body(int sess, const int32_t* pos3, const int32_t* pos_dev, const int32_t* min_pos_dev,
                            const kernels::CandidateDraw* draw_dev, int64_t pos_host, int64_t min_pos_host,
                            const kernels::CandidateDraw& draw_host, bool pdl_on, cudaStream_t s,
-                           const float* tree_inv_temp_dev = nullptr);
-    bool capture_draft_graph(int sess, std::string& err);
+                           const float* tree_inv_temp_dev, bool extended);
+    bool capture_draft_graph(int sess, std::string& err, bool extended = false);
+    cudaGraphExec_t& draft_graph(int sess, bool extended) {
+        return draft_gexec_[(size_t) sess + (extended ? rings_.size() : 0)];
+    }
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
@@ -197,7 +200,7 @@ private:
     std::vector<Layer> L_;
     std::vector<std::vector<Ring>> rings_;   // [session][layer]
     std::vector<int64_t> from_;              // [session] the lowest position its rings hold of its conversation
-    std::vector<cudaGraphExec_t> draft_gexec_;   // [session] captured solo draft graph (uploaded on own_)
+    std::vector<cudaGraphExec_t> draft_gexec_;   // base graphs, then extended graphs, each indexed by session
     bool draft_graph_off_ = false;
     const NativeHead* head_ = nullptr;
     // scratch: a lane's taps and commit buffers, lane 0's also the draft's
@@ -239,6 +242,11 @@ private:
     FileRange vocab_;
     int32_t* map_ = nullptr;
     int64_t n_base_ = 0, n_rows_ = 0;   ///< listed tokens, and the positions the head scores (a multiple of 128)
+    int32_t* extended_map_ = nullptr;
+    int64_t extended_base_ = 0, extended_rows_ = 0;
+    std::vector<uint8_t> added_;
+    std::vector<DraftCoverage> coverage_;
+    bool is_added(int32_t id) const { return id >= 0 && (size_t) id < added_.size() && added_[(size_t) id]; }
     Dflash2CtxRows ctx_;                ///< guarded by ctx_mu_ (prompt reads note into it beside the drafts)
     std::mutex ctx_mu_;
     std::mutex from_mu_;                ///< guards from_, the per-session ring floor: the serving thread (slot ops, decode
