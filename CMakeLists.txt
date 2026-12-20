@@ -2435,6 +2435,7 @@ if(BUILD_TESTING)
   add_executable(spec_tests
     tests/spec/spec_suite_main.cpp
     tests/spec/suffix_drafter_test.cpp
+    tests/spec/series_draft_test.cpp
     tests/spec/controller_test.cpp
     tests/spec/draft_policy_test.cpp)
   target_link_libraries(spec_tests PRIVATE spec)

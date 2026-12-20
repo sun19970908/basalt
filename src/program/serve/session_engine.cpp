@@ -21,6 +21,7 @@
 #include "basalt/program/probe_rates.hpp"
 #include "basalt/protocol.hpp"
 #include "basalt/spec/draft_policy.hpp"
+#include "basalt/spec/series_draft.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
 #include "basalt/vision/video.hpp"
 
@@ -109,6 +110,9 @@ public:
                 basalt::log::error("basalt serve", "--grammar on: %s", gerr.c_str());
                 return 2;
             }
+            if (sfx && pv.vocab && session().solo_copy_window() > session().max_window())
+                series_zero = basalt::spec::SeriesDraft::decimal_zero(pv.vocab->size(),
+                    [&](int32_t id) -> const std::string& { return pv.vocab->bytes(id); });
             vocab_ = std::move(pv);
         }
         {
@@ -1275,6 +1279,7 @@ public:
     /// Prompt lookup (--suffix-draft) for a model whose sessions take copied drafts: the solo request's history.
     bool lookup_on() const { return o.suffix_draft > 0 && sessions_[0]->copy_drafts(); }
     std::optional<basalt::spec::SuffixDrafter> sfx;
+    int32_t series_zero = -1;
     /// --draft-log FILE, opened once.
     FILE* draft_log() {
         static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a");
@@ -1334,6 +1339,8 @@ public:
     void seed_tiers() {}
     void decode_state_begin() {
         draws_ = (uint64_t) reply_drawn();
+        series_ = {};
+        series_ready_ = series_used_ = false;
         n_draft_ = 0;
         hybrid_drafts_ = false;
         drafts_.assign((size_t) max_window(), 0);
@@ -1374,8 +1381,18 @@ public:
     // a lookup proposal takes the window when its first token is the drafter's (or the drafter has none) and the policy
     // expects more tokens per ms from it
     void lookup_window(int& T, bool& from_sfx, int& sfx_match) {
+        series_used_ = false;
         if (!rt_.sfx || first_window || ppl != nullptr) return;
         const int most = (int) std::min<int64_t>(max_window(), most_rows());
+        if (series_ready_) {
+            series_ready_ = false;
+            if (most == (int) sbuf_.size() && most > rt_.session().max_window()) {
+                // The same path as a copy: every row is verified and the first mismatch ends the prefix.
+                T = most;
+                series_used_ = from_sfx = true;
+                return;
+            }
+        }
         if (most < 2) return;
         const int proposed = rt_.sfx->propose(most - 1, sbuf_.data());
         sfx_match = rt_.sfx->last_match();
@@ -1479,6 +1496,7 @@ public:
         if (tree_acc_ >= 0) return tree_acc_;
         int a = 0;
         while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+        if (series_used_) series_.feedback(a, T - 1);
         return a;
     }
     int tree_acc_ = -1;
@@ -1530,6 +1548,18 @@ public:
             }
         }
         const int neural = rt_.session().max_window();
+        // Never use prompt tokens, discarded drafts or an earlier request as series evidence.
+        // The commit already holds the verified input rows. The last emitted token is the next anchor.
+        const int width = max_window();
+        if (req_sp.greedy && rt_.series_zero >= 0 && width > neural && a >= e0 &&
+            width == (int) sbuf_.size() && n >= 0 && (size_t) n <= consumed.size() &&
+            max_new - produced_n - (a - e0 + 1) >= width && p + a + 1 + width <= runtime_.o.max_context &&
+            series_.propose(std::span<const int32_t>(consumed).subspan((size_t) n), outv[(size_t) a],
+                            rt_.series_zero, std::span<int32_t>(sbuf_).first((size_t) width - 1))) {
+            series_ready_ = true;
+            after_launch();
+            return true;
+        }
         const int n = drafts_ahead(std::min(T, neural), neural);
         bool hooked = false;
         const std::function<void()> hook = [&] { hooked = true; after_launch(); };
@@ -1585,7 +1615,7 @@ public:
     bool window_parts(basalt::core::WindowParts& p) const { return rt_.session().window_parts(p); }
     bool window_cold() const { return rt_.session().window_cold(); }
     void observe_policy(bool from_sfx, bool from_grammar, int n_neural, int T, int a, int sfx_match, Clock::time_point round0) {
-        if (ppl != nullptr) return;   // a quality gate's windows are forced, not drafted
+        if (ppl != nullptr || series_used_) return;   // neither forced rows nor series train the suffix or neural policy
         const basalt::model::ModelSession& s = rt_.session();
         const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - round0).count() - s.window_capture_ms();
         if (!from_grammar) {
@@ -1729,6 +1759,8 @@ private:
     bool own_drafts_ = false;
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
     std::vector<int32_t> drafts_, sbuf_;
+    basalt::spec::SeriesDraft series_;
+    bool series_ready_ = false, series_used_ = false;
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;
     FILE* draft_log_ = nullptr;

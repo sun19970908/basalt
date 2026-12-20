@@ -1,0 +1,137 @@
+// A proposal only. The target verifier must check every row, including literal separators.
+#pragma once
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <span>
+
+namespace basalt::spec {
+
+class SeriesDraft {
+    static constexpr int kPeriod = 256;
+    static constexpr int kMaxDigits = 9;
+    static constexpr int kEvidence = 36;
+    static constexpr int kLimit = 999999999;
+    struct Field {
+        int32_t value;
+        unsigned char digits;  // zero for a literal token
+        bool number() const { return digits != 0; }
+    };
+
+    static int length(int64_t value) {
+        int n = 1;
+        while (value >= 10) { value /= 10; ++n; }
+        return n;
+    }
+    static bool continues(Field a, Field b, Field c) {
+        if (a.number() != b.number() || b.number() != c.number()) return false;
+        if (!a.number()) return a.value == b.value && b.value == c.value;
+        if ((int64_t) c.value - b.value != (int64_t) b.value - a.value) return false;
+        if (a.digits == b.digits && b.digits == c.digits) return true;
+        return length(a.value) == a.digits && length(b.value) == b.digits && length(c.value) == c.digits;
+    }
+
+public:
+    // Enable only for a vocabulary that actually spells 0..9 as a consecutive run of ids.
+    template<class Bytes>
+    static int32_t decimal_zero(size_t count, Bytes bytes) {
+        const size_t limit = std::min(count, (size_t) std::numeric_limits<int32_t>::max());
+        for (size_t i = 0; i + 10 <= limit; ++i) {
+            int d = 0;
+            for (; d < 10; ++d) {
+                const auto& text = bytes((int32_t) i + d);
+                if (text.size() != 1 || text[0] != '0' + d) break;
+            }
+            if (d == 10) return (int32_t) i;
+        }
+        return -1;
+    }
+
+    // A caller may consult this object once per window. feedback() is for verified proposals only.
+    void feedback(int kept_drafts, int offered) {
+        if (offered > 0 && kept_drafts < offered) backoff_ = 4;
+    }
+
+    // prefix holds already committed reply tokens, anchor is the last emitted token.
+    // The tokenizer supplies the first id of a contiguous run for digits 0..9.
+    // Failed proposals may leave scratch dirty. No input after the anchor is consulted.
+    bool propose(std::span<const int32_t> prefix, int32_t anchor, int32_t zero, std::span<int32_t> scratch) {
+        if (backoff_ > 0) { --backoff_; return false; }
+        if (prefix.size() < kEvidence - 1 || scratch.empty() || scratch.size() > 31 ||
+            zero < 0 || zero > std::numeric_limits<int32_t>::max() - 9) return false;
+        auto at = [&](size_t i) { return i < prefix.size() ? prefix[i] : anchor; };
+        auto decimal = [&](int32_t x) { return x >= zero && x <= zero + 9; };
+        size_t n = prefix.size() + 1;
+        const size_t end = n;
+        while (n && decimal(at(n - 1))) {
+            if (end - n == kMaxDigits) return false;
+            --n;
+        }
+        const size_t partial = end - n;
+        // Recent fields in reverse order. No generation-length-dependent allocations.
+        std::array<Field, 3 * kPeriod> history;
+        int used = 0, numbers = 0;
+        while (n && used < (int) history.size()) {
+            const int32_t x = at(n - 1);
+            if (!decimal(x)) {
+                history[used++] = {x, 0};
+                --n;
+                continue;
+            }
+            int v = 0, mul = 1, count = 0;
+            while (n && decimal(at(n - 1)) && count < kMaxDigits) {
+                v += (at(--n) - zero) * mul;
+                mul *= 10;
+                ++count;
+            }
+            if (n && decimal(at(n - 1))) break;
+            history[used++] = {v, (unsigned char) count};
+            ++numbers;
+        }
+        if (used < kEvidence || numbers < 3) return false;
+        for (int p = 2; p <= used / 3; ++p) {
+            const int span = std::max(kEvidence, 3 * p);
+            bool varying = false, valid = true;
+            for (int i = 0; i < span - 2 * p; ++i) {
+                const Field c = history[i], b = history[p + i], a = history[2 * p + i];
+                if (!continues(a, b, c)) { valid = false; break; }
+                varying |= c.number() && c.value != b.value;
+            }
+            if (!valid || !varying) continue;
+            size_t w = 0, skipped = 0;
+            auto put = [&](int32_t id) {
+                if (skipped < partial) {
+                    if (id != at(end - partial + skipped)) valid = false;
+                    ++skipped;
+                } else if (w < scratch.size()) scratch[w++] = id;
+            };
+            for (int step = 0; valid && w < scratch.size(); ++step) {
+                const int idx = p - 1 - step % p;
+                const Field c = history[idx], b = history[idx + p];
+                if (!c.number()) { put(c.value); continue; }
+                const int64_t next = c.value + ((int64_t) c.value - b.value) * (1 + step / p);
+                if (next < 0 || next > kLimit) { valid = false; break; }
+                const bool padded = c.digits > length(c.value) || b.digits > length(b.value);
+                int width = length(next);
+                // The first decrease in width is ambiguous: 1000 may be followed by 999 or 0999.
+                if (!padded && width < c.digits) { valid = false; break; }
+                if (padded) width = std::max(width, (int) c.digits);
+                int divisor = 1;
+                for (int d = 1; d < width; ++d) divisor *= 10;
+                while (divisor > 0) {
+                    put(zero + (int32_t) (next / divisor % 10));
+                    divisor /= 10;
+                }
+            }
+            if (valid && w == scratch.size()) return true;
+        }
+        return false;
+    }
+
+private:
+    int backoff_ = 0;
+};
+
+}  // namespace basalt::spec
