@@ -166,7 +166,9 @@ void QfnEngine::warm_prompt_path(QfnSession& s) {
         return kv_release(slot_state(0), cells0, ke) && ok;   // the slot's cells back to what the start gave it
     };
     const int64_t cap = o.max_context - 2;   // (the slot's cells end there)
-    const int64_t n1 = std::min<int64_t>(o.prefill_chunk + 1, cap), n2 = std::min<int64_t>(o.prefill_chunk / 2 + 257, cap);
+    // Bound synthetic work at startup without shrinking the actual prompt chunks.
+    const int64_t warm = o.prefill_auto_fit ? std::min<int64_t>(o.prefill_chunk, 16384) : o.prefill_chunk;
+    const int64_t n1 = std::min<int64_t>(warm + 1, cap), n2 = std::min<int64_t>(warm / 2 + 257, cap);
     const bool a = pass(n1);
     const bool b = pass(n2);
     drive.d.usage = usage;
