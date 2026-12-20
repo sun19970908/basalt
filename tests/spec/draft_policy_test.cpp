@@ -19,6 +19,7 @@
 //  13. a short copy that keeps failing loses to confident drafts; windows past 8 rows stay within the cap.
 #include "basalt/spec/draft_policy.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <random>
 
@@ -259,6 +260,22 @@ int run_draft_policy_test() {
                   p.cost_ms(8) < p.cost_ms(1) * 1.25,
               "observe_cost: learns flat resident cost curve across early windows");
         check(p.chance_rate(0.05f) == q0, "observe_cost: leaves drafter confidence bins untouched");
+    }
+    {
+        // A long copy may be the first measured size. An absent cost prior would make the
+        // initial scale infinite and all later sizes derived from this one unusable.
+        bool ok = true;
+        for (double spill : {0.0, 0.2, 0.4, 1.0})
+            for (bool timed : {false, true})
+                for (int first = 1; first <= DraftPolicy::kMaxT; ++first) {
+                    DraftPolicy p(DraftPolicy::kMaxT, 0.03, timed, spill);
+                    for (int t = 2; t <= DraftPolicy::kMaxT; ++t)
+                        ok = ok && p.cost_ms(t) > p.cost_ms(t - 1);
+                    p.observe_cost(first, cost(first));
+                    for (int t = 1; t <= DraftPolicy::kMaxT; ++t)
+                        ok = ok && p.cost_ms(t) > 0 && std::isfinite(p.cost_ms(t));
+                }
+        check(ok, "positive increasing priors and finite costs after every first width");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
