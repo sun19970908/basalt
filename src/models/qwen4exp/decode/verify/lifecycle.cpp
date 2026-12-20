@@ -407,7 +407,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             int want = (int) basalt::core::exp_flag("solo_max_t", copy_rows ? copy_cap : basalt::kernels::kVerifySegMaxT);
             if (basalt::core::exp_flag("df2_tree", 1) != 0)
                 want = std::max(want, (int) basalt::core::exp_flag("df2_tree_nodes", 8));
-            solo_cap_ = std::clamp(want, basalt::kernels::kVerifySegMaxT, kSoloGraphCap);
+            // Only linear copies have the extra fixed width. A tree or a diagnostic request
+            // for a width in the gap still uses the ordinary verifier.
+            solo_cap_ = copy_rows && want >= kSoloGraphCap ? copy_cap :
+                        std::clamp(want, basalt::kernels::kVerifySegMaxT, basalt::kernels::kDecMaxT);
             wide_copies_ = copy_rows && (solo_cap_ == kSoloGraphCap || solo_cap_ == basalt::kernels::kDecMaxT);
         } else {
             wide_copies_ = false;

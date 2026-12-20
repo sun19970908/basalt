@@ -173,7 +173,8 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     }
     solo_has_tree_ = false;
     const bool check_tree = !use_tree && qsa_tree_ok && r.tree_accepted != nullptr && r.logits == nullptr &&
-                            r.n_tokens >= 2 && basalt::core::exp_flag("q4_tree_check", 0) != 0;
+                            r.n_tokens >= 2 && r.n_tokens <= basalt::kernels::kDecMaxT &&
+                            basalt::core::exp_flag("q4_tree_check", 0) != 0;
     basalt::kernels::DraftTree run_tree_buf{};
     if (use_tree) {
         run_tree_buf = solo_tree_;

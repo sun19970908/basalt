@@ -98,7 +98,7 @@ bool Verifier::run_tree(int T, const basalt::kernels::DraftTree& tree, int64_t p
     if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
     const OnDevice on_device(device_);
     last_batch_ = false;
-    if (T < 2 || T > solo_max_t() || T > tree.n_nodes) { err = "verify: tree window size out of range"; return false; }
+    if (T < 2 || T > solo_max_t() || T > kernels::kDecMaxT || T > tree.n_nodes) { err = "verify: tree window size out of range"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
     if (wait_abort_code() != 0) { err = "verify: a device wait timed out in an earlier window; restart the engine"; return false; }
     const ModelGeometry& g = *g_;
@@ -358,7 +358,10 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
     const OnDevice on_device(device_);
     last_batch_ = false;
-    if (T < 1 || T > solo_max_t()) { err = "verify: window size out of range"; return false; }
+    if (T < 1 || T > solo_max_t() || (T > kernels::kDecMaxT && (!wide_copies_ || T != kSoloGraphCap))) {
+        err = "verify: window size out of range";
+        return false;
+    }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
     if (wait_abort_code() != 0) { err = "verify: a device wait timed out in an earlier window; restart the engine"; return false; }
     const ModelGeometry& g = *g_;
