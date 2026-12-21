@@ -1,91 +1,200 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 430" width="920" height="430" role="img" aria-label="Qwen4-35B-A3B NVFP4 Decode Benchmark on RTX 5060 Ti 16GB vs Upstream Basalt">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 620" width="940" height="620" role="img" aria-label="basalt-5060ti-turbo R5.1 Benchmark on RTX 5060 Ti 16GB: 607.1 tok/s weighted, 1500.9 tok/s struct, 1740.9 tok/s peak">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0b1020"/>
-      <stop offset="100%" stop-color="#111827"/>
+      <stop offset="0%" stop-color="#070b14"/>
+      <stop offset="55%" stop-color="#0d1424"/>
+      <stop offset="100%" stop-color="#0b1322"/>
     </linearGradient>
-    <linearGradient id="barTurbo" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#10b981"/>
-      <stop offset="100%" stop-color="#34d399"/>
+    <linearGradient id="cardBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#111c33"/>
+      <stop offset="100%" stop-color="#0c1426"/>
     </linearGradient>
-    <linearGradient id="barPeak" x1="0" y1="0" x2="1" y2="0">
+    <linearGradient id="barR51" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#059669"/>
+      <stop offset="55%" stop-color="#10b981"/>
       <stop offset="100%" stop-color="#6ee7b7"/>
+    </linearGradient>
+    <linearGradient id="barR41" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0d9488"/>
+      <stop offset="100%" stop-color="#2dd4bf"/>
+    </linearGradient>
+    <linearGradient id="barV1" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
     </linearGradient>
     <linearGradient id="bar5070" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#3b82f6"/>
       <stop offset="100%" stop-color="#60a5fa"/>
     </linearGradient>
     <linearGradient id="barStock1" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#64748b"/>
+      <stop offset="0%" stop-color="#475569"/>
       <stop offset="100%" stop-color="#94a3b8"/>
     </linearGradient>
     <linearGradient id="barMedian" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="0%" stop-color="#334155"/>
       <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+    <linearGradient id="barPurple" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#a78bfa"/>
+    </linearGradient>
+    <linearGradient id="barAmber" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
     </linearGradient>
   </defs>
 
-  <rect width="920" height="430" rx="14" fill="url(#bg)" stroke="#1e293b" stroke-width="1.5"/>
+  <!-- Outer Frame -->
+  <rect width="940" height="620" rx="16" fill="url(#bg)" stroke="#1e293b" stroke-width="1.5"/>
 
   <!-- Header -->
-  <text x="32" y="42" fill="#f8fafc" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="21" font-weight="700">
-    Qwen4-35B-A3B (NVFP4) — Official Weighted Decode Speed (tok/s)
+  <text x="32" y="42" fill="#f8fafc" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="22" font-weight="800">
+    Qwen4-35B-A3B (NVFP4) on a Single $429 RTX 5060 Ti 16GB
   </text>
   <text x="32" y="65" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="13">
-    basalt-bench (conv + struct + prose, token-weighted) · Higher is better · 100% Bit-Exact Lossless (struct = 7230 tokens)
+    basalt-5060ti-turbo R5.1 (64-Row Linear Verifier) · Higher is better · 35,870-token SHA-256 Bit-Exact Lossless
   </text>
 
-  <!-- Gridlines -->
-  <g stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4">
-    <line x1="270" y1="92" x2="270" y2="346"/>
-    <line x1="395" y1="92" x2="395" y2="346"/>
-    <line x1="520" y1="92" x2="520" y2="346"/>
-    <line x1="645" y1="92" x2="645" y2="346"/>
-    <line x1="770" y1="92" x2="770" y2="346"/>
+  <!-- Lossless Badge Pill -->
+  <rect x="720" y="22" width="188" height="30" rx="15" fill="#064e3b" stroke="#10b981" stroke-width="1.2"/>
+  <text x="814" y="41" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" font-weight="700" text-anchor="middle">
+    100% BIT-EXACT LOSSLESS
+  </text>
+
+  <!-- 4 Hero KPI Cards -->
+  <!-- Card 1 -->
+  <rect x="32" y="84" width="210" height="68" rx="10" fill="url(#cardBg)" stroke="#10b981" stroke-opacity="0.55" stroke-width="1.2"/>
+  <text x="46" y="110" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="22" font-weight="800">1,740.9 tok/s</text>
+  <text x="46" y="128" fill="#e2e8f0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="600">Long Struct / Copy Peak</text>
+  <text x="46" y="143" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="10.5">Live copy 1,693.5 · 120/120 exact</text>
+
+  <!-- Card 2 -->
+  <rect x="254" y="84" width="210" height="68" rx="10" fill="url(#cardBg)" stroke="#34d399" stroke-opacity="0.45" stroke-width="1.2"/>
+  <text x="268" y="110" fill="#34d399" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="22" font-weight="800">1,500.9 tok/s</text>
+  <text x="268" y="128" fill="#e2e8f0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="600">Official basalt-bench Struct</text>
+  <text x="268" y="143" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="10.5">3.84x median 5060 Ti · 7230 tok</text>
+
+  <!-- Card 3 -->
+  <rect x="476" y="84" width="210" height="68" rx="10" fill="url(#cardBg)" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.2"/>
+  <text x="490" y="110" fill="#38bdf8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="22" font-weight="800">607.1 tok/s</text>
+  <text x="490" y="128" fill="#e2e8f0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="600">Official Weighted Decode</text>
+  <text x="490" y="143" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="10.5">2.11x 5060 Ti · 1.71x RTX 5070</text>
+
+  <!-- Card 4 -->
+  <rect x="698" y="84" width="210" height="68" rx="10" fill="url(#cardBg)" stroke="#a78bfa" stroke-opacity="0.45" stroke-width="1.2"/>
+  <text x="712" y="110" fill="#c4b5fd" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="22" font-weight="800">1,065.6 tok/s</text>
+  <text x="712" y="128" fill="#e2e8f0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="600">Real Code Editing Avg</text>
+  <text x="712" y="143" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="10.5">Peak 1,408 tok/s · 2.31x vs R4.1</text>
+
+  <!-- LEFT PANEL: Official Weighted Decode Progression -->
+  <rect x="32" y="168" width="430" height="390" rx="12" fill="#0b1222" stroke="#1e293b" stroke-width="1.2"/>
+  <text x="48" y="194" fill="#f8fafc" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="14.5" font-weight="700">
+    Official Weighted Decode (conv + struct + prose)
+  </text>
+  <text x="48" y="211" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11">
+    basalt-bench token-weighted decode_tps · scale 0–650 tok/s
+  </text>
+
+  <!-- Left Gridlines (x=48..358, width=310 for 650 tok/s) -->
+  <g stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4">
+    <line x1="48" y1="224" x2="48" y2="538"/>
+    <line x1="143.4" y1="224" x2="143.4" y2="538"/>
+    <line x1="238.8" y1="224" x2="238.8" y2="538"/>
+    <line x1="334.2" y1="224" x2="334.2" y2="538"/>
   </g>
-  <g fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" text-anchor="middle">
-    <text x="270" y="366">0</text>
-    <text x="395" y="366">100</text>
-    <text x="520" y="366">200</text>
-    <text x="645" y="366">300</text>
-    <text x="770" y="366">400 tok/s</text>
+  <g fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10">
+    <text x="48" y="550" text-anchor="middle">0</text>
+    <text x="143.4" y="550" text-anchor="middle">200</text>
+    <text x="238.8" y="550" text-anchor="middle">400</text>
+    <text x="334.2" y="550" text-anchor="middle">600</text>
   </g>
 
-  <!-- Row 1: basalt-5060ti-turbo Peak -->
-  <text x="32" y="118" fill="#6ee7b7" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="13.5" font-weight="700">basalt-5060ti-turbo (Peak)</text>
-  <text x="32" y="135" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11">RTX 5060 Ti 16GB · DDR4 · BF16 PLE</text>
-  <rect x="270" y="102" width="464.9" height="32" rx="6" fill="url(#barPeak)"/>
-  <text x="745" y="123" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14" font-weight="700">371.9 tok/s</text>
-  <text x="745" y="138" fill="#34d399" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="10.5">+29.3% vs median 5060 Ti</text>
+  <!-- L1: R5.1 Peak 607.1 -> w=289.5 -->
+  <text x="48" y="238" fill="#6ee7b7" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">R5.1 Turbo (64-row, Q8_0 PLE) — Peak (+111%)</text>
+  <rect x="48" y="245" width="289.5" height="20" rx="5" fill="url(#barR51)"/>
+  <text x="345" y="260" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5" font-weight="800">607.1 tok/s</text>
 
-  <!-- Row 2: basalt-5060ti-turbo Mean (-r 3) -->
-  <text x="32" y="176" fill="#34d399" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="13.5" font-weight="700">basalt-5060ti-turbo (-r 3 Avg)</text>
-  <text x="32" y="193" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11">RTX 5060 Ti 16GB · struct 480.9 tok/s</text>
-  <rect x="270" y="160" width="455.1" height="32" rx="6" fill="url(#barTurbo)"/>
-  <text x="735" y="181" fill="#34d399" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14" font-weight="700">364.1 tok/s</text>
-  <text x="735" y="196" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="10.5">+45.9 tok/s vs #1 stock 5060 Ti</text>
+  <!-- L2: R4.1 523.0 -> w=249.4 -->
+  <text x="48" y="289" fill="#2dd4bf" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">R4.1 Turbo (32-row, Q8_0 PLE)</text>
+  <rect x="48" y="296" width="249.4" height="20" rx="5" fill="url(#barR41)"/>
+  <text x="305" y="311" fill="#2dd4bf" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5" font-weight="700">523.0 tok/s</text>
 
-  <!-- Row 3: Upstream RTX 5070 -->
-  <text x="32" y="234" fill="#93c5fd" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="13.5" font-weight="600">Upstream Basalt — RTX 5070</text>
-  <text x="32" y="251" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11">v0.7.2 · 12GB 250W · #0af10d</text>
-  <rect x="270" y="218" width="443.8" height="32" rx="6" fill="url(#bar5070)"/>
-  <text x="724" y="239" fill="#93c5fd" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14" font-weight="700">355.0 tok/s</text>
+  <!-- L3: v1 Turbo 371.9 -> w=177.4 -->
+  <text x="48" y="340" fill="#38bdf8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="600">v1 Turbo (T=8 GDDR7 opt, BF16 PLE)</text>
+  <rect x="48" y="347" width="177.4" height="20" rx="5" fill="url(#barV1)"/>
+  <text x="233" y="362" fill="#38bdf8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5" font-weight="700">371.9 tok/s</text>
 
-  <!-- Row 4: Upstream #1 RTX 5060 Ti -->
-  <text x="32" y="292" fill="#cbd5e1" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="13.5" font-weight="600">Upstream #1 — RTX 5060 Ti</text>
-  <text x="32" y="309" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11">16GB · R9 5900X · +120/+500 OC · #53c286</text>
-  <rect x="270" y="276" width="397.8" height="32" rx="6" fill="url(#barStock1)"/>
-  <text x="678" y="297" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="14" font-weight="700">318.2 tok/s</text>
+  <!-- L4: Upstream RTX 5070 355.0 -> w=169.3 -->
+  <text x="48" y="391" fill="#93c5fd" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="600">Upstream Basalt — RTX 5070 12GB (250W)</text>
+  <rect x="48" y="398" width="169.3" height="20" rx="5" fill="url(#bar5070)"/>
+  <text x="225" y="413" fill="#93c5fd" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5" font-weight="700">355.0 tok/s</text>
 
-  <!-- Row 5: Upstream Median RTX 5060 Ti -->
-  <text x="32" y="346" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="13">Upstream Median — RTX 5060 Ti</text>
-  <rect x="270" y="328" width="359.6" height="24" rx="5" fill="url(#barMedian)"/>
-  <text x="640" y="345" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" font-weight="600">287.7 tok/s</text>
+  <!-- L5: Upstream #1 5060 Ti 318.2 -> w=151.8 -->
+  <text x="48" y="442" fill="#cbd5e1" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="600">Upstream #1 — RTX 5060 Ti (+120/+500 OC)</text>
+  <rect x="48" y="449" width="151.8" height="20" rx="5" fill="url(#barStock1)"/>
+  <text x="208" y="464" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5" font-weight="700">318.2 tok/s</text>
 
-  <!-- Footer Note -->
-  <rect x="32" y="384" width="856" height="30" rx="6" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
-  <text x="46" y="403" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11.5">
-    Test rig: RTX 5060 Ti 16GB (198W, +150/+2000 MHz) · i5-12600KF · 96 GiB DDR4 · PCIe 5.0 x8 · Ubuntu · ~98.5% sustained GDDR7 bandwidth roof at 481 tok/s struct
+  <!-- L6: Upstream Median 5060 Ti 287.7 -> w=137.2 -->
+  <text x="48" y="493" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="12">Upstream Median — RTX 5060 Ti (#0d28a3)</text>
+  <rect x="48" y="500" width="137.2" height="20" rx="5" fill="url(#barMedian)"/>
+  <text x="193" y="515" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5" font-weight="600">287.7 tok/s</text>
+
+  <!-- RIGHT PANEL: R5.1 Real-World Workloads -->
+  <rect x="478" y="168" width="430" height="390" rx="12" fill="#0b1222" stroke="#1e293b" stroke-width="1.2"/>
+  <text x="494" y="194" fill="#f8fafc" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="14.5" font-weight="700">
+    R5.1 Workload Breakdown (Same RTX 5060 Ti)
+  </text>
+  <text x="494" y="211" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11">
+    4-slot server · 262K ctx · scale 0–1,800 tok/s · Full transparency
+  </text>
+
+  <!-- Right Gridlines (x=494..794, width=300 for 1800 tok/s -> 1/6 px per tok/s) -->
+  <g stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4">
+    <line x1="494" y1="224" x2="494" y2="538"/>
+    <line x1="594" y1="224" x2="594" y2="538"/>
+    <line x1="694" y1="224" x2="694" y2="538"/>
+    <line x1="794" y1="224" x2="794" y2="538"/>
+  </g>
+  <g fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10">
+    <text x="494" y="550" text-anchor="middle">0</text>
+    <text x="594" y="550" text-anchor="middle">600</text>
+    <text x="694" y="550" text-anchor="middle">1200</text>
+    <text x="794" y="550" text-anchor="middle">1800</text>
+  </g>
+
+  <!-- R1: Long Structured 1740.9 -> w=290.2 -->
+  <text x="494" y="238" fill="#6ee7b7" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">Long Structured Tables / CSV / Enum (Peak)</text>
+  <rect x="494" y="245" width="290.2" height="20" rx="5" fill="url(#barR51)"/>
+  <text x="791" y="260" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5" font-weight="800">1,740.9 t/s</text>
+
+  <!-- R2: Live Verbatim Copy + Edit 1693.5 -> w=282.3 -->
+  <text x="494" y="289" fill="#34d399" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">Live Config Copy + Tail Edit (dl=56.8 · 120/120)</text>
+  <rect x="494" y="296" width="282.3" height="20" rx="5" fill="url(#barR51)"/>
+  <text x="783" y="311" fill="#34d399" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5" font-weight="800">1,693.5 t/s</text>
+
+  <!-- R3: Official Struct 1500.9 -> w=250.2 -->
+  <text x="494" y="340" fill="#2dd4bf" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">Official basalt-bench Struct (dl=47.5 · 32.1 ms/win)</text>
+  <rect x="494" y="347" width="250.2" height="20" rx="5" fill="url(#barR41)"/>
+  <text x="752" y="362" fill="#2dd4bf" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5" font-weight="700">1,500.9 t/s</text>
+
+  <!-- R4: Real Code Editing 1065.6 -> w=177.6 -->
+  <text x="494" y="391" fill="#c4b5fd" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">Real Code Editing Avg (18 prompts · Peak 1,408)</text>
+  <rect x="494" y="398" width="177.6" height="20" rx="5" fill="url(#barPurple)"/>
+  <text x="679" y="413" fill="#c4b5fd" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5" font-weight="700">1,065.6 t/s</text>
+
+  <!-- R5: 4x Concurrency 362.7 -> w=60.5 -->
+  <text x="494" y="442" fill="#38bdf8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="600">4x Concurrent Aggregate (4 active streams)</text>
+  <rect x="494" y="449" width="60.5" height="20" rx="5" fill="url(#barV1)"/>
+  <text x="563" y="464" fill="#38bdf8" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12" font-weight="700">321–363 tok/s</text>
+
+  <!-- R6: Unconstrained Chat / Prose 254.2 -> w=42.4 -->
+  <text x="494" y="493" fill="#fbbf24" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="600">Unconstrained Chat / Prose (DFlash2 baseline)</text>
+  <rect x="494" y="500" width="42.4" height="20" rx="5" fill="url(#barAmber)"/>
+  <text x="545" y="515" fill="#fbbf24" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12" font-weight="700">225–254 / 197 tok/s</text>
+
+  <!-- Footer Strip -->
+  <rect x="32" y="572" width="876" height="32" rx="8" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <text x="48" y="592" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif" font-size="11.5">
+    Rig: RTX 5060 Ti 16GB (198W, +150/+2000 MHz, 55°C / 147W load) · i5-12600KF · 96 GiB DDR4 · 16K–64K Prefill: 10,416 tok/s · 0/96 MoE diff
   </text>
 </svg>
