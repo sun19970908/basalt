@@ -1,4 +1,5 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
@@ -54,6 +55,16 @@ int weights(Context& context) {
          basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs),
                                               basalt::core::MtpDrafter::draft_geometry(basalt::core::MtpFiles::from(srcs), g),
                                               mtp_bytes, err));
+    // Size the drafter's taps and the verifier together, regardless of the number of slots.
+    int sms = 0, dev = 0, major = 0;
+    if (o.serve && !o.spec_given && o.spec == basalt::kernels::kVerifySegMaxT && !o.dflash2.empty() &&
+        o.suffix_draft > 0 && !multi_gpu && o.peer_device < 0 && o.peer_devices.empty() &&
+        g.n_embd == 2048 && g.n_layers == 40 && g.n_expert == 256 && K == 8 &&
+        basalt::core::exp_flag("df2_chain", 0) == 0 && basalt::core::exp_flag("df2_tree", 0) == 0 &&
+        cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major == 12 &&
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms == 36)
+        o.linear_rows = 64;
     uint64_t df_bytes = 0;
     if (planned && !o.dflash2.empty() && o.spec >= 2) {
         basalt::core::Dflash2Config dc;

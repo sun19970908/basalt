@@ -43,6 +43,9 @@ void QfnSession::reset() {
 // whole draft windows fill two windows or more run as that many full windows a round (a window reads every expert once,
 // so a draft row it holds costs little; one window would cut each slot to a few rows).
 int QfnSession::round_rows(int slots) const {
+    // The segmented planner still caps mixed batches. A lone slot can use the solo
+    // copy graph, including when the server was configured for several conversations.
+    if (slots == 1 && solo_now() && e_.ver.wide_copies()) return std::min(batch_rows(), solo_copy_window());
     if (e_.ver.zero_doorbell()) {
         const int b = batch_rows(), want = slots * max_window();
         return b > 0 && want >= 2 * b ? want / b * b : b;
@@ -78,7 +81,7 @@ int QfnSession::window_limit(int64_t) const {
 }
 int QfnSession::solo_prompt_tail(int64_t rows) const {
     if (rows - 1 > e_.o.short_read || !e_.ver.wide_copies() || e_.read_others_) return 1;
-    return copy_tail(rows, max_window(), solo_copy_window());
+    return copy_tail(rows, max_window(), std::min(32, solo_copy_window()));
 }
 int64_t QfnSession::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& QfnSession::batch_shared() { return e_.slot_shared; }

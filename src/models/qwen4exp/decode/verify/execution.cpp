@@ -358,7 +358,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
     const OnDevice on_device(device_);
     last_batch_ = false;
-    if (T < 1 || T > solo_max_t() || (T > kernels::kDecMaxT && (!wide_copies_ || T != kSoloGraphCap))) {
+    if (T < 1 || T > solo_max_t() || (T > kernels::kDecMaxT && (!wide_copies_ || (T != 32 && T != kSoloGraphCap)))) {
         err = "verify: window size out of range";
         return false;
     }
@@ -609,7 +609,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
             w.layer = (int) (l + 1);
-            w.n_tok = std::min(n, (int) kVerifyMaxT);
+            w.n_tok = std::min(n, (int) kVerifyHostMaxT);
             w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
             w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
             w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;

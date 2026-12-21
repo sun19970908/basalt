@@ -207,12 +207,8 @@ void Verifier::stage_commit(int n_keep) {
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
     for (int64_t i = 0; i < nG; ++i)
         h_commit_[2 + max_t_ + i] = in_place_run_ >= 0 && (size_t) i < in_place_[in_place_run_].size() ? in_place_[in_place_run_][(size_t) i] : 0;
-    // Wide solo windows replay GDN in two ordered segments before the normal commit graph.
-    if (n_keep > basalt::kernels::kDecMaxT) {
-        std::fill_n(h_commit_ + 2 + max_t_, nG, 1);
-        h_commit_[3 + max_t_ + nG] = basalt::kernels::kDecMaxT;
-        h_commit_[4 + max_t_ + nG] = n_keep - basalt::kernels::kDecMaxT;
-    }
+    // The linear launch below commits these layers. Suppress replay in the normal graph.
+    if (n_keep > basalt::kernels::kDecMaxT) std::fill_n(h_commit_ + 2 + max_t_, nG, 1);
     if (++commit_epoch_ == 0) ++commit_epoch_;
     h_commit_[2 + max_t_ + nG] = (int32_t) commit_epoch_;
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -280,19 +276,10 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         cudaStreamWaitEvent(cm_, ev_commit_go_, 0);
         decode_events().record(DecodeEvents::kCommitPre, cm_);
         if (n_keep > basalt::kernels::kDecMaxT) {
-            constexpr int step = basalt::kernels::kDecMaxT;
-            const int64_t layers = g_->n_gdn_layers();
             auto ga = commit_gdn_layer(0);
-            ga.n_layers = (int) layers;
+            ga.n_layers = (int) g_->n_gdn_layers();
             ga.in_place = nullptr;
-            ga.n_keep = m_commit_ + 3 + max_t_ + layers;
-            basalt::kernels::gdn_commit_layers(ga, cm_, 144, step);
-            ga.h += step * ga.C;
-            ga.qkv += step * ga.C;
-            ga.gate += step * ga.h_v;
-            ga.beta += step * ga.h_v;
-            ++ga.n_keep;
-            basalt::kernels::gdn_commit_layers(ga, cm_, 144, step);
+            basalt::kernels::gdn_commit_linear(ga, n_keep, cm_);
         }
         const cudaError_t le = cudaGraphLaunch(commit_exec_[lazy_on() ? 1 : 0], cm_);
         decode_events().record(DecodeEvents::kCommitPost, cm_);

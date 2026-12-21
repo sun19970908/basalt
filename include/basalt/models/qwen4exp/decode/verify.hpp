@@ -176,12 +176,12 @@ public:
     int max_t() const { return max_t_; }
     /// The bytes of the device arena init carved.
     uint64_t arena_held() const { return arena_held_; }
-    static constexpr int kSoloGraphCap = 2 * basalt::kernels::kDecMaxT;
+    static constexpr int kSoloGraphCap = 4 * basalt::kernels::kDecMaxT;
     /// With a wide copy window only the ordinary widths and the full copy width need graphs.
     void set_wide_copies(bool on) { wide_copies_ = on; }
     bool wide_copies() const { return wide_copies_; }
     bool solo_width(int t) const {
-        return !wide_copies_ || t <= basalt::kernels::kVerifySegMaxT || t == basalt::kernels::kDecMaxT || t == solo_max_t();
+        return !wide_copies_ || t <= basalt::kernels::kVerifySegMaxT || t == basalt::kernels::kDecMaxT || t == 32 || t == solo_max_t();
     }
     int solo_max_t() const { return max_t_ < solo_cap_ ? max_t_ : solo_cap_; }
     /// The rows of a batch window the device-planned MoE tail holds (0: the tail is off; a window of more rows plans its
@@ -828,6 +828,7 @@ private:
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* sh_xq_ = nullptr;                                // T columns of q8_1 for shared expert branch
+    float* chain_state_ = nullptr;   ///< private midpoint, never committed by verification
     float *qkv_L_ = nullptr, *h_L_ = nullptr, *gate_L_ = nullptr, *beta_L_ = nullptr;   // per GDN layer
     float *z_ = nullptr, *y_ = nullptr;
     float* gab_ = nullptr;                                    // a batch window's GDN gates: alpha [T][HV], then beta

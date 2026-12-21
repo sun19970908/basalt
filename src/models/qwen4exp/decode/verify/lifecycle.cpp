@@ -162,6 +162,8 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
     lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
     xq_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes(max_in, (int) T));
     sh_xq_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes(max_in, (int) T));
+    if (N == 2048 && T >= kSoloGraphCap)
+        chain_state_ = b.take<float>((uint64_t) g.ssm_state_size * HV * g.ssm_state_size + C * (g.ssm_d_conv - 1));
     qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
     gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
     z_ = b.take<float>(T * ZV); y_ = b.take<float>(T * ZV); gab_ = b.take<float>(2 * T * HV);
@@ -295,7 +297,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(sizeof(basalt::kernels::DraftTree) + 16, (void**) &h_dtree_, (void**) &m_dtree_) &&
               mapped(T * basalt::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
               mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_) &&
-              mapped((5 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
+              mapped((7 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
               mapped(64, (void**) &h_pend_, (void**) &m_pend_) &&
               mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
               mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
@@ -403,15 +405,21 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (g.n_embd == 2048 && lb_ == 0 && le_ >= g.n_layers && peer_ == nullptr && xpeers_.empty()) {
             const bool copy_rows = wide_copies_ && max_t_ >= basalt::kernels::kDecMaxT && sms == 36 &&
                                    basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape;
-            const int copy_cap = max_t_ >= kSoloGraphCap && g.n_expert_used == 8 ? kSoloGraphCap : basalt::kernels::kDecMaxT;
+            int copy_cap = max_t_ >= 32 && g.n_expert_used == 8 ? 32 : basalt::kernels::kDecMaxT;
+            if (copy_rows && max_t_ >= kSoloGraphCap && g.n_expert_used == 8 && chain_state_ && g.n_layers == 40 &&
+                g.n_expert == 256 && g.ssm_state_size == 128 && g.ssm_d_conv == 4 && !gs_nk0_) {
+                bool tiled = true;
+                for (int l = 0; l < g.n_layers; ++l) tiled = tiled && tile_type(l) == 40;
+                if (tiled) copy_cap = kSoloGraphCap;
+            }
             int want = (int) basalt::core::exp_flag("solo_max_t", copy_rows ? copy_cap : basalt::kernels::kVerifySegMaxT);
             if (basalt::core::exp_flag("df2_tree", 1) != 0)
                 want = std::max(want, (int) basalt::core::exp_flag("df2_tree_nodes", 8));
             // Only linear copies have the extra fixed width. A tree or a diagnostic request
             // for a width in the gap still uses the ordinary verifier.
-            solo_cap_ = copy_rows && want >= kSoloGraphCap ? copy_cap :
+            solo_cap_ = copy_rows && want >= 32 ? std::min(copy_cap, want >= kSoloGraphCap ? kSoloGraphCap : 32) :
                         std::clamp(want, basalt::kernels::kVerifySegMaxT, basalt::kernels::kDecMaxT);
-            wide_copies_ = copy_rows && (solo_cap_ == kSoloGraphCap || solo_cap_ == basalt::kernels::kDecMaxT);
+            wide_copies_ = copy_rows && solo_cap_ >= basalt::kernels::kDecMaxT;
         } else {
             wide_copies_ = false;
         }

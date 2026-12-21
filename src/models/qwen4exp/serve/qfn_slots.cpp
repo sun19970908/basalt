@@ -690,7 +690,7 @@ bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, in
     const bool wide = df_on && !read_others_ && self.solo_copy_window() > S &&
                       (solo() || solo_enter(self.slot(), a));
     const int normal = mtp_on || df_on || read_others_ ? S : std::max(S, ver.solo_max_t());
-    const int W = wide ? self.solo_copy_window() : normal;
+    const int W = wide ? std::min(32, self.solo_copy_window()) : normal;
     std::vector<int32_t> win((size_t) W), nxt((size_t) W);
     for (int64_t q = a; q < b;) {
         if (r.stop && r.stop()) { e = "cancelled"; return false; }
