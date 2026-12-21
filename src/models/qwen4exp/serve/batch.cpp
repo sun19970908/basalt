@@ -7,6 +7,8 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
 
+#include <algorithm>
+
 namespace basalt::models::qwen4exp::serve {
 
 uint64_t QfnEngine::row_hash(int t) {
@@ -73,7 +75,25 @@ bool QfnEngine::round_begin(int running, std::string& e) {
             Host::mark(Host::kAdaptJoin);
         }
         {
-            if (xq_stage != 0) {
+            if (xq_stage == 0 && ba_win % o.adapt_every == 0) {
+                const int64_t np0 = xq_noplace;
+                ok = xq_round();
+                ba_swaps += (int64_t) xq.size();
+                ba_noplace += xq_noplace - np0;
+                ++ba_rounds;
+                acted = true;
+            }
+            // A matching CPU copy on both sides means that no copy back is needed. Queue
+            // the incoming transfer a round earlier, after the ordinary residency fence.
+            // Keep a fixed phase boundary for reproducible requests, peers and exchanges.
+            const bool ready = acted && xq_stage == 1 && !o.reproducible && !multi_gpu &&
+                               !peer.valid() && xpeers.empty() && src.complement_ready() &&
+                               o.linear_rows == 64 && running == 1 &&
+                               std::all_of(xq.begin(), xq.end(), [&](const XSwap& x) {
+                                   return !x.xchg && !x.p2p && src.has_resident(x.layer, x.in) &&
+                                          src.has_resident(x.lout, x.out);
+                               });
+            if (ok && xq_stage != 0 && (!acted || ready)) {
                 const int was = xq_stage;
                 ok = xq_advance(true);
                 // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
@@ -93,13 +113,6 @@ bool QfnEngine::round_begin(int running, std::string& e) {
                         ba_job = true;
                     }
                 }
-                acted = true;
-            } else if (ba_win % o.adapt_every == 0) {
-                const int64_t np0 = xq_noplace;
-                ok = xq_round();
-                ba_swaps += (int64_t) xq.size();
-                ba_noplace += xq_noplace - np0;
-                ++ba_rounds;
                 acted = true;
             }
         }
