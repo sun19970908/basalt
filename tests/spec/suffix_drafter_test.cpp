@@ -348,6 +348,70 @@ void unit_tests() {
             check(index.splice(block, conf, 7, 64, out) == 0, "no splicing of tree proposals");
         }
     }
+    {   // A resumed edit sees only the prompt and the accepted prefix, including a partial final change.
+        check(!SuffixDrafter::quote_rows(11, 300, 80, 64), "too short for a quote");
+        check(!SuffixDrafter::quote_rows(40, 90, 80, 64), "the quote ends at the prompt boundary");
+        check(!SuffixDrafter::quote_rows(40, 300, 9, 64), "no match before the start");
+        check(SuffixDrafter::quote_rows(12, 300, 80, 64) == 16 &&
+              SuffixDrafter::quote_rows(16, 300, 80, 64) == 32 &&
+              SuffixDrafter::quote_rows(24, 300, 80, 64) == 64, "quote widths follow the verified suffix");
+        size_t trials = 0;
+        for (int old = 1; old <= 8; ++old)
+            for (int now = 1; now <= 8; ++now) {
+                std::vector<int32_t> doc, text;
+                size_t source = 0, used = 0;
+                for (int row = 0; row < 12; ++row) {
+                    for (int w = 0; w < 22; ++w) {
+                        doc.push_back(500 + 40 * row + w);
+                        text.push_back(doc.back());
+                        if (row == 2 && w == 12) { source = doc.size(); used = text.size(); }
+                    }
+                    for (int k = 0; k < old; ++k) doc.push_back(200 + k);
+                    for (int k = 0; k < now; ++k) text.push_back(100 + k);
+                }
+                SuffixDrafter draft(3, 64, 4096);
+                draft.append(doc.data(), doc.size());
+                draft.append(text.data(), used);
+                for (int n : {15, 31, 63}) {
+                    int32_t guess[64] = {};
+                    size_t begin = 0;
+                    check(draft.propose(n, guess, &begin) == n && begin == source, "locate a verified source");
+                    guess[n] = -31;
+                    check(draft.edit(doc.size(), begin, n, guess) && std::equal(guess, guess + n, text.begin() + used) &&
+                          guess[n] == -31, "repeat only the confirmed replacement");
+                    if (n == 63) {
+                        const auto* bonus = text.data() + used;
+                        int32_t next[64] = {};
+                        check(draft.resume_edit(64, next, bonus, 64) == 64 &&
+                              std::equal(next, next + 63, bonus + 64), "edits continue inside a replacement");
+                        std::vector<int32_t> changed(bonus, bonus + 64);
+                        changed.back() = 200000;
+                        check(!draft.resume_edit(64, next, changed.data(), changed.size()), "a changed bonus stops the edit");
+                        draft.append(bonus, 64);
+                        check(draft.resume_edit(32, next) == 32 && std::equal(next, next + 31, bonus + 64),
+                              "committed and pending extensions agree");
+                        draft.append(200001);
+                        check(!draft.resume_edit(64, next), "committed mismatch stops replay");
+                    }
+                    ++trials;
+                }
+                draft.reset();
+                draft.append(doc.data(), doc.size());
+                draft.append(text.data(), used);
+                draft.append(doc.data() + source, 40);
+                int32_t retained[63] = {};
+                check(!draft.edit(doc.size(), source + 40, 31, retained), "a later exception cancels the rule");
+                check(!draft.resume_edit(64, retained), "no continuation after an exception");
+                text[22] = 8000;
+                draft.reset();
+                draft.append(doc.data(), doc.size());
+                draft.append(text.data(), used);
+                int32_t plain[65] = {};
+                check(!draft.edit(doc.size(), source, 63, plain) && !draft.edit(doc.size(), source, 64, plain) &&
+                      !draft.edit(doc.size(), doc.size(), 15, plain), "inconsistent edits or invalid range");
+            }
+        std::printf("edited quotes: %zu bounded continuations\n", trials);
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 }  // namespace

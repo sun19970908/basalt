@@ -354,8 +354,17 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         const int width = sl.lp_top < 0 && !sl.script_guard.on && !sl.guard && s.window_limit(sl.p) == 0
             ? basalt::spec::SeriesDraft::tile(std::min<int64_t>(sl.max_new - sl.produced, ctx - sl.p),
                                                std::min(s.solo_copy_window(), (int) std::size(sl.sbuf))) : 0;
-        const int k = sl.sfx->propose(std::max(width, s.max_window()) - 1, sl.sbuf);
-        if (bpolicy->skip_neural(k, sl.sfx->last_match())) {
+        size_t source = 0;
+        const int k = sl.sfx->propose(std::max(width, s.max_window()) - 1, sl.sbuf, &source);
+        const size_t prompt = sl.sfx->size() - std::min(sl.sfx->size(), (size_t) sl.produced);
+        const int quote = sl.sfx->quote_rows(sl.sfx->last_match(), prompt, source, std::min(width, k + 1));
+        if (width > s.max_window()) sl.copy_rows = sl.sfx->resume_edit(width, sl.sbuf);
+        if (sl.copy_rows > 0) w.want = 0;
+        else if (quote > s.max_window()) {
+            sl.sfx->edit(prompt, source, quote - 1, sl.sbuf);
+            sl.copy_rows = quote;
+            w.want = 0;
+        } else if (bpolicy->skip_neural(k, sl.sfx->last_match())) {
             if (width > s.max_window()) sl.copy_rows = basalt::spec::SeriesDraft::tile(k + 1, width);
             w.want = 0;
         }

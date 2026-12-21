@@ -35,9 +35,17 @@ public:
     void append(int32_t token) { append(&token, 1); }
 
     /// Write up to `max_k` proposed next tokens to `out`; returns how many (0 = no match of at least min_match).
-    int propose(int max_k, int32_t* out);
+    int propose(int max_k, int32_t* out, size_t* source = nullptr);
     /// Propose next tokens as if `extra[0..extra_n)` were appended to the history, without mutating the index.
-    int propose_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match_out = nullptr) const;
+    int propose_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match_out = nullptr,
+                      size_t* source = nullptr) const;
+    /// Limit an early resumption to a real span of the prompt before the response.
+    static int quote_rows(int match, size_t prompt, size_t source, int room);
+    /// Rewrite only proposals: two earlier identical, locally aligned changes are required.
+    bool edit(size_t prompt, size_t source, int n, int32_t* out);
+    /// Carry an edit through a tile boundary only if every intervening token, including
+    /// the target's bonus token, agrees. Never use a proposal as committed history.
+    int resume_edit(int room, int32_t* out, const int32_t* extra = nullptr, size_t count = 0) const;
 
     /// Try the continuation of a confident prefix of a complete neural block. Returns the
     /// full verification width (including the anchor), or zero. Does not change the block
@@ -65,6 +73,8 @@ private:
 
     int min_match_, max_match_;
     std::vector<int32_t> hist_;
+    std::vector<int32_t> edited_;   // bounded proposals in the current reply
+    size_t edit_start_ = 0;
     static constexpr uint32_t kLongBit = 1u << 31;
     std::vector<Slot> table_, long_;
     std::vector<uint32_t> dirty_;   // the slots in use (long table flagged), so a reset clears only those

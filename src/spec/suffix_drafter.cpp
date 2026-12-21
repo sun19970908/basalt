@@ -26,6 +26,7 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
 }
 
 void SuffixDrafter::reset() {
+    edited_.clear();
     hist_.clear();
     copy_distance_ = 0;
     for (const uint32_t d : dirty_) (d & kLongBit ? long_ : table_)[d & ~kLongBit] = Slot{};   // only what was filled
@@ -56,6 +57,7 @@ bool SuffixDrafter::is_prefix_of(const int32_t* tokens, size_t n) const {
 }
 
 void SuffixDrafter::sync_prefix(const int32_t* tokens, size_t n, bool extend) {
+    edited_.clear();
     if (!extend) reset();
     last_match_ = 0;
     copy_distance_ = 0;
@@ -75,6 +77,7 @@ bool SuffixDrafter::sync_and_append(const int32_t* tokens, size_t n, int32_t pic
         !prepared->hist_.empty() && prepared->hist_.size() - 1 == n && prepared->hist_.back() == pick &&
         (n == 0 || std::memcmp(prepared->hist_.data(), tokens, n * sizeof(int32_t)) == 0)) {
         *this = *prepared;
+        edited_.clear();
         copy_distance_ = 0;
         last_match_ = 0;
         return true;
@@ -150,7 +153,8 @@ static int finish_period(int32_t* out, int n, int limit, int match) {
     return limit;
 }
 
-int SuffixDrafter::propose(int max_k, int32_t* out) {
+int SuffixDrafter::propose(int max_k, int32_t* out, size_t* source) {
+    if (source) *source = 0;
     last_match_ = 0;
     const size_t n = hist_.size();
     if (n < 4 || max_k <= 0) return 0;
@@ -174,6 +178,7 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     }
     if (best_len < min_match_) return 0;
     last_match_ = best_len;
+    if (source) *source = best_end + 1;
     if (best_len >= 2 * LONG_ORDER) copy_distance_ = cur - best_end;
     int k = 0;
     // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
@@ -190,7 +195,8 @@ const SuffixDrafter::Slot* SuffixDrafter::find_slot_ro(const std::vector<Slot>& 
     return nullptr;
 }
 
-int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match_out) const {
+int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match_out, size_t* source) const {
+    if (source) *source = 0;
     if (match_out) *match_out = 0;
     const size_t base_n = hist_.size(), tot = base_n + extra_n;
     if (tot < 4 || max_k <= 0) return 0;
@@ -241,9 +247,86 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
     }
     if (best_len < min_match_) return 0;
     if (match_out) *match_out = best_len;
+    if (source) *source = best_end + 1;
     int k = 0;
     for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = at(q);
     return finish_period(out, k, max_k, best_len);
+}
+
+int SuffixDrafter::quote_rows(int match, size_t prompt, size_t source, int room) {
+    if (match < 12 || source < (size_t) match || source >= prompt) return 0;
+    for (int rows : {64, 32, 16}) {
+        if (room >= rows && prompt - source >= (size_t) (rows - 1) && match >= 8 + rows / 4) return rows;
+    }
+    return 0;
+}
+
+bool SuffixDrafter::edit(size_t prompt, size_t source, int n, int32_t* out) {
+    // Match two short edits backwards, each with an identical run on both sides.
+    // Restrict the search to the current request and a bounded tail of its reply.
+    edited_.clear();
+    if (n <= 0 || n > 63 || source >= prompt || prompt >= hist_.size() ||
+        (size_t) n > prompt - source) return false;
+    constexpr size_t anchor = 6, limit = 8;
+    size_t a = source, b = hist_.size();
+    const size_t floor = std::max(prompt, b > 2048 ? b - 2048 : size_t{0});
+    const auto equal = [&](size_t x, size_t y, size_t count) {
+        return std::equal(hist_.data() + x, hist_.data() + x + count, hist_.data() + y);
+    };
+    size_t before = 0, after = 0, from = 0, to = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        const size_t end = b;
+        while (a && b > floor && hist_[a - 1] == hist_[b - 1]) { --a; --b; }
+        if (end - b < anchor || a < anchor + 1 || b - floor < anchor + 1) return false;
+        if (pass == 1) {
+            if (a < before + anchor || b - floor < after + anchor || !equal(a - before, from, before) ||
+                !equal(b - after, to, after) || !equal(a - before - anchor, b - after - anchor, anchor)) return false;
+            break;
+        }
+        // First agreement with the shortest combined difference. Empty spans are excluded.
+        for (size_t total = 2; total <= 2 * limit && !before; ++total) {
+            for (size_t x = 1; x < total && x <= limit; ++x) {
+                const size_t y = total - x;
+                if (y > limit || a < x + anchor || b - floor < y + anchor) continue;
+                if (!equal(a - x - anchor, b - y - anchor, anchor)) continue;
+                before = x; after = y;
+                a -= x; b -= y;
+                from = a; to = b;
+                break;
+            }
+        }
+        if (!before) return false;
+    }
+    // A later occurrence left intact by the target contradicts a blanket replacement.
+    for (size_t i = from + before; i + before <= source; ++i)
+        if (equal(i, from, before)) return false;
+    constexpr size_t limit_out = 1024;
+    edit_start_ = hist_.size();
+    bool changed = false;
+    for (size_t i = source; i < prompt && edited_.size() < limit_out;) {
+        if (before <= prompt - i && equal(i, from, before)) {
+            for (size_t j = 0; j < after && edited_.size() < limit_out; ++j) edited_.push_back(hist_[to + j]);
+            i += before;
+            changed = true;
+        } else edited_.push_back(hist_[i++]);
+    }
+    if (!changed || edited_.size() < (size_t) n) { edited_.clear(); return false; }
+    std::copy_n(edited_.data(), n, out);
+    return true;
+}
+
+int SuffixDrafter::resume_edit(int room, int32_t* out, const int32_t* extra, size_t count) const {
+    if (room < 16 || edited_.empty() || hist_.size() < edit_start_) return 0;
+    const size_t used = hist_.size() - edit_start_;
+    if (used > edited_.size() || count > edited_.size() - used || used + count == 0) return 0;
+    if (used && !std::equal(edited_.data(), edited_.data() + used, hist_.data() + edit_start_)) return 0;
+    if (count && (!extra || !std::equal(extra, extra + count, edited_.data() + used))) return 0;
+    for (int rows : {64, 32, 16})
+        if (room >= rows && edited_.size() - used - count >= (size_t) (rows - 1)) {
+            std::copy_n(edited_.data() + used + count, rows - 1, out);
+            return rows;
+        }
+    return 0;
 }
 
 int SuffixDrafter::splice(const int32_t* block, const float* confidence, int n, int room, int32_t* out) const {

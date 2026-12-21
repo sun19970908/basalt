@@ -1395,12 +1395,20 @@ public:
             }
         }
         if (most < 2) return;
-        const int proposed = rt_.sfx->propose(most - 1, sbuf_.data());
+        size_t source = 0;
+        const int proposed = rt_.sfx->propose(most - 1, sbuf_.data(), &source);
         sfx_match = rt_.sfx->last_match();
         const int neural = rt_.session().max_window();
         // Only extend a copy when the neural draft was skipped. Recheck after the emitted rows
         // reached the index. Every proposed token still goes through the target verifier.
         const int copy = basalt::spec::SeriesDraft::tile(std::min<int64_t>(proposed + 1, max_new - produced_n), most);
+        const int quote = rt_.sfx->quote_rows(sfx_match, (size_t) n, source, copy);
+        if (n_draft_ == 0 && quote > neural) {
+            T = quote;
+            rt_.sfx->edit((size_t) n, source, T - 1, sbuf_.data());
+            from_sfx = true;
+            return;
+        }
         if (n_draft_ == 0 && copy > neural && rt_.policy->skip_neural(proposed, sfx_match)) {
             T = copy;
             from_sfx = true;
@@ -1539,20 +1547,28 @@ public:
         n_draft_ = 0;
         hybrid_drafts_ = false;
         if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
-        // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
-        if (rt_.sfx && ppl == nullptr && a >= e0) {
-            int pre_match = 0;
-            const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
-            if (rt_.policy->skip_neural(pre_k, pre_match)) {
-                after_launch();
-                return true;
-            }
-        }
         const int neural = rt_.session().max_window();
         // Never use prompt tokens, discarded drafts or an earlier request as series evidence.
         // The commit already holds the verified input rows. The last emitted token is the next anchor.
         const int width = basalt::spec::SeriesDraft::tile(
             std::min<int64_t>(max_new - produced_n - (a - e0 + 1), runtime_.o.max_context - p - a - 1), max_window());
+        if (rt_.sfx && a >= e0 && width > neural && width <= (int) sbuf_.size()) {
+            ready_rows_ = rt_.sfx->resume_edit(width, sbuf_.data(), outv.data() + e0, (size_t) (a - e0 + 1));
+            if (ready_rows_) { after_launch(); return true; }
+        }
+        // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
+        if (rt_.sfx && ppl == nullptr && a >= e0) {
+            int pre_match = 0;
+            size_t source = 0;
+            const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match, &source);
+            const int room = (int) std::min<int64_t>({pre_k + 1, max_new - produced_n - (a - e0 + 1),
+                                                        runtime_.o.max_context - p - a - 1});
+            if (rt_.policy->skip_neural(pre_k, pre_match) ||
+                rt_.sfx->quote_rows(pre_match, (size_t) n, source, room) > rt_.session().max_window()) {
+                after_launch();
+                return true;
+            }
+        }
         // No drawn draft distribution is attached to a lookup. A sampled request uses the
         // target's own draw at each position, exactly as it does for a verbatim copy.
         if (rt_.series_zero >= 0 && width > neural && a >= e0 &&
