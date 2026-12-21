@@ -1,4 +1,4 @@
-// Compare all vocabulary rows to the original integer path, including the two halves of a 32-row tile.
+// Compare all vocabulary rows to the original integer path, including the two halves of a 64-row tile.
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include <cuda_runtime.h>
@@ -53,7 +53,7 @@ int main() {
         prop.major < 12)
         return 77;
 
-    constexpr int K = 2048, N = 248320, T = 32;
+    constexpr int K = 2048, N = 248320, T = 64;
     std::mt19937 rng(72);
     std::vector<int8_t> w((size_t)K * N);
     for (size_t i = 0; i < w.size(); i += 4) {
@@ -67,6 +67,8 @@ int main() {
         x[i * K] = 127;
     std::fill_n(x.data(), K, 0.f);
     std::fill_n(x.data() + K, K, -127.f);
+    for (int t = 0; t < T; ++t)
+        for (int k = 0; k < K; ++k) x[t * K + k] = std::ldexp(x[t * K + k], t % 13 - 10);
     for (auto& v : sc)
         v = (1 + rng() % 1024) / 131072.f;
     std::vector<int32_t> ids(N);
@@ -128,6 +130,15 @@ int main() {
     for (int t = 0; t < T; ++t)
         if (std::memcmp(h.data() + t * N, baseline.data() + ((t + 17) % T) * N, N * 4)) return 1;
     std::printf("Rotated rows: all results bitwise equal, max absolute and relative GPU error 0\n");
+    for (int offset : {0, 32}) {
+        copy(xx, std::vector<float>(x.begin() + offset * K, x.begin() + (offset + 32) * K));
+        w8a8_quantize(xx, xx, K, 32, nullptr);
+        w8a8_vhead(iw, rn, K, N, xx, 32, keep, scr, y, nullptr);
+        std::vector<float> tile(32 * N);
+        CK(cudaMemcpy(tile.data(), y, tile.size() * 4, cudaMemcpyDeviceToHost));
+        if (std::memcmp(h.data() + offset * N, tile.data(), tile.size() * 4)) return 1;
+    }
+    std::printf("Two 32-row tiles match the rotated 64-row tile exactly.\n");
     for (auto p : bufs)
         CK(cudaFree(p));
     return 0;
