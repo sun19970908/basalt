@@ -1,4 +1,4 @@
-// GDN at 32 rows against two 16-row calls, a stepwise commit, and a double-precision CPU replay.
+// GDN at 64 rows against four 16-row calls, a stepwise commit, and a double-precision CPU replay.
 #include "basalt/kernels/gdn_window.hpp"
 #include <cuda_runtime.h>
 #include <random>
@@ -11,7 +11,7 @@
 #include <bit>
 #include <cstdlib>
 using namespace basalt::kernels;
-constexpr int S = 128, H = 32, K = 16, N = 2048, C = (H + 2 * K) * S, V = H * S, T = 32;
+constexpr int S = 128, H = 32, K = 16, N = 2048, C = (H + 2 * K) * S, V = H * S, T = 64;
 constexpr size_t ST = S * V + 3 * C, Q = V / 32 * 36;
 #define GPU(call)                                                                                                      \
     do {                                                                                                               \
@@ -141,7 +141,7 @@ void replay_cpu(const DecRecArgs& a, const Results& result, float* committed) {
     if (internal.absolute > 1.e-5 || output.absolute > 1.e-5 || state.absolute > 1.e-5) std::exit(1);
 }
 
-void run(const DecRecArgs& source, Results& dest, float* state, int offset, int len) {
+void run(const DecRecArgs& source, Results& dest, float* state, int offset, int len, float* mid = nullptr) {
     auto a = source;
     a.state = state;
     a.qkv += offset * C;
@@ -152,7 +152,8 @@ void run(const DecRecArgs& source, Results& dest, float* state, int offset, int 
     a.beta = dest.beta + offset * H;
     a.y = dest.y + offset * V;
     a.yq = dest.yq + offset * Q;
-    dec_gdn_rec(a, len, nullptr);
+    if (len == 64) dec_gdn_linear64(a, mid, nullptr);
+    else dec_gdn_rec(a, len, nullptr);
 }
 GdnCommitLayers args(const DecRecArgs& source, Results& dest, float* state, int offset, int* nkeep) {
     GdnCommitLayers a{};
@@ -229,14 +230,19 @@ int main() {
     a.ssm_a = rnd(H, -.1f, .07f);
     a.dt = rnd(H);
     Results small, big;
+    auto mid = rnd(ST);
+    const auto untouched = read(init, ST);
     a.state = init;
     for (auto g : {GdnGate::Sigmoid, GdnGate::Silu}) {
         a.gate_act = g;
         GPU(cudaMemcpy(s1, init, ST * 4, cudaMemcpyDeviceToDevice));
-        run(a, big, init, 0, 32);
-        run(a, small, s1, 0, 16);
-        gdn_commit_layers(args(a, small, s1, 0, keep + 16), nullptr, 32, 16);
-        run(a, small, s1, 16, 16);
+        run(a, big, init, 0, T, mid);
+        if (read(init, ST) != untouched) return 1;
+        for (int t = 0; t < T; t += 16) {
+            run(a, small, s1, t, 16);
+            gdn_commit_layers(args(a, small, s1, t, keep + 16), nullptr, 32, 16);
+            if (t == 16) same("midpoint", s1, mid, ST);
+        }
         same("conv", small.h, big.h, T * C);
         same("alpha", small.gate, big.gate, T * H);
         same("beta", small.beta, big.beta, T * H);
@@ -247,18 +253,53 @@ int main() {
             GPU(cudaMemcpy(s2, init, ST * 4, cudaMemcpyDeviceToDevice));
             for (int t = 0; t < n; t++)
                 gdn_commit_layers(args(a, small, s1, t, keep + 1), nullptr, 32, 8);
-            gdn_commit_layers(args(a, big, s2, 0, keep + std::min(n, 16)), nullptr, 144, 16);
-            if (n > 16) gdn_commit_layers(args(a, big, s2, 16, keep + n - 16), nullptr, 144, 16);
+            gdn_commit_linear(args(a, big, s2, 0, nullptr), n, nullptr);
             same("state", s1, s2, ST);
         }
         replay_cpu(a, big, s2);
-        std::printf("PASS gate=%d T32 vs 16+16, kept rows 0..32, max absolute and relative GPU error 0\n", (int)g);
+        std::printf("PASS gate=%d T64 vs 4x16, kept rows 0..64, max absolute and relative GPU error 0\n", (int)g);
     }
+    constexpr int layers = 30;
+    auto* test_states = rnd(ST * layers, 0.0f, 0.01f);
+    auto* ref_states = rnd(ST * layers, 0.0f, 0.01f);
+    GPU(cudaMemcpy(ref_states, test_states, ST * layers * 4, cudaMemcpyDeviceToDevice));
+    auto mult = args(a, big, test_states, 0, nullptr);
+    mult.n_layers = layers;
+    auto repeat = [&](const float* src, size_t size) {
+        auto* dst = dev<float>(layers * size);
+        for (int l = 0; l < layers; ++l)
+            GPU(cudaMemcpy(dst + l * size, src, size * sizeof(float), cudaMemcpyDeviceToDevice));
+        return dst;
+    };
+    mult.h = repeat(mult.h, T * C);
+    mult.qkv = repeat(mult.qkv, T * C);
+    mult.gate = repeat(mult.gate, T * H);
+    mult.beta = repeat(mult.beta, T * H);
+    const auto linear = [&] { gdn_commit_linear(mult, T, nullptr); };
+    const auto split = [&] {
+        for (int t = 0; t < T; t += 16) {
+            auto ref = mult;
+            ref.state = ref_states;
+            ref.n_keep = keep + 16;
+            ref.h += t * C;
+            ref.qkv += t * C;
+            ref.gate += t * H;
+            ref.beta += t * H;
+            gdn_commit_layers(ref, nullptr, 144, 16);
+        }
+    };
+    linear();
+    split();
+    same("multilayer", test_states, ref_states, ST * layers);
+    const double before = timing(split, 20), after = timing(linear, 20);
+    std::printf("64-row state replay: 30 layers match, linear %.2f us, four launches %.2f us, %.2f GB/s state read+write\n",
+                after, before, (2.0 * ST * layers * sizeof(float)) / (1000 * after));
+    double t64 = timing([&] { run(a, big, init, 0, T, mid); });
     double t32 = timing([&] { run(a, big, init, 0, 32); });
     double t16 = timing([&] { run(a, small, init, 0, 16); });
-    std::printf("GDN us T16 %.3f T32 %.3f\n", t16, t32);
+    std::printf("GDN us T16 %.3f T32 %.3f T64 %.3f\n", t16, t32, t64);
     const auto bytes = 4.0 * (ST + T * (C + N + V + C + 2 * H + V) + C * 4 + 2 * H + S) + 2.0 * H * N * 2 + T * Q;
-    std::printf("GDN: %.2f GB/s at %d rows (logical input and output bytes)\n", bytes / (t32 * 1000), T);
+    std::printf("GDN: %.2f GB/s at %d rows (logical input and output bytes)\n", bytes / (t64 * 1000), T);
     for (auto p : bufs)
         GPU(cudaFree(p));
     return 0;

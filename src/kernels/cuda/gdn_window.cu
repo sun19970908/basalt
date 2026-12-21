@@ -507,7 +507,7 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_kernel(const 
     cg::cluster_group cl = cg::this_cluster();
     rec_block<MAXT, NJ, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
 }
-template<int NJ>
+template<int NJ, bool Forward = false>
 __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_tree32_kernel(const DecRecArgs a, int T) {
     extern __shared__ __align__(16) unsigned char dyn_smem[];
     auto& sm = *reinterpret_cast<RecSmem<NJ, 32>*>(dyn_smem);
@@ -517,7 +517,7 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_tree32_kernel
         DecRecArgs rows = a;
         rows.tree_parent = nullptr;
         rows.qkv_out = nullptr;
-        rows.state_out = nullptr;
+        if constexpr (!Forward) rows.state_out = nullptr;
         rec_block<32, NJ, false>(rows, 32, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
     } else {
         rec_block<32, NJ, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
@@ -902,6 +902,42 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec: %s", cudaGetErrorString(e)); std::exit(1); }
+}
+
+void dec_gdn_linear64(const DecRecArgs& source, float* midpoint, void* stream) {
+    if (!midpoint || source.n_embd != 2048 || source.tree_parent || source.nk || source.qkv_out ||
+        source.state_out || source.h_k <= 0 || source.h_v % source.h_k || mapped_heads(source) < 1) {
+        basalt::log::error("basalt", "dec_gdn_linear64: invalid arguments");
+        std::exit(1);
+    }
+    constexpr int rows = 32;
+    constexpr size_t smem = sizeof(RecSmem<8, rows>);
+    const auto s = static_cast<cudaStream_t>(stream);
+    DecRecArgs first = source;
+    first.state_out = midpoint;
+    first.early_trigger = false;
+    const dim3 grid((unsigned) (mapped_heads(first) * 4)), block(S);
+    const auto status = cudaFuncSetAttribute(rec_tree32_kernel<8, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             (int) smem);
+    if (status != cudaSuccess) {
+        basalt::log::error("basalt", "dec_gdn_linear64: %s", cudaGetErrorString(status));
+        std::exit(1);
+    }
+    launch_pdl(rec_tree32_kernel<8, true>, grid, block, smem, s, first, rows);
+    DecRecArgs last = source;
+    last.state = midpoint;
+    last.qkv += rows * source.C;
+    last.x += rows * source.n_embd;
+    last.h += rows * source.C;
+    last.z += rows * source.h_v * S;
+    last.gate += rows * source.h_v;
+    last.beta += rows * source.h_v;
+    if (last.y) last.y += rows * source.h_v * S;
+    if (last.y16) last.y16 += rows * source.h_v * S;
+    last.yq = static_cast<unsigned char*>(source.yq) + rows * source.h_v * (S / 32) * 36;
+    // State is read before the dependency wait. Order both calls on the stream.
+    PdlScope dependency(false);
+    dec_gdn_rec(last, rows, stream);
 }
 
 void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream,
