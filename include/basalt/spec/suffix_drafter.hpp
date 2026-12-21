@@ -39,6 +39,11 @@ public:
     /// Propose next tokens as if `extra[0..extra_n)` were appended to the history, without mutating the index.
     int propose_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match_out = nullptr) const;
 
+    /// Try the continuation of a confident prefix of a complete neural block. Returns the
+    /// full verification width (including the anchor), or zero. Does not change the block
+    /// or the index. A success must be sampled as a lookup, without neural probabilities.
+    int splice(const int32_t* block, const float* confidence, int n, int room, int32_t* out) const;
+
     /// Length of the match behind the last proposal (0 if none).
     int last_match() const { return last_match_; }
     size_t size() const { return hist_.size(); }

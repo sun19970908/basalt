@@ -54,6 +54,36 @@ class SeriesDraft {
         return curved;
     }
 
+    // Each literal column can have its own cycle (day of week, shift, status). Looking for
+    // one shared period would need the least common multiple of the column periods. Require
+    // two repeats and a wrap for each varying label, and a separate changing numeric column.
+    static bool columns(std::span<const Field> f, int p, std::array<unsigned char, kPeriod>& cycles) {
+        if (p > 48 || (int) f.size() < 5 * p) return false;
+        bool step = false, rotation = false;
+        for (int j = 0; j < p; ++j) {
+            const auto at = [&](int i) { return f[j + i * p]; };
+            if (at(0).number()) {
+                for (int i = 0; i < 3; ++i)
+                    if (!same_form(at(i), at(i + 1), at(i + 2)) || curvature(at(i), at(i + 1), at(i + 2)) != 0)
+                        return false;
+                step |= at(0).value != at(1).value;
+                continue;
+            }
+            int period = 0;
+            for (int k = 1; k <= 8 && (2 * k + 1) * p <= (int) f.size(); ++k) {
+                bool same = true;
+                for (int i = 0; i < std::max(k + 1, 5 - k); ++i) {
+                    if (at(i).number() || at(i + k).number() || at(i).value != at(i + k).value) { same = false; break; }
+                }
+                if (same) { period = k; break; }
+            }
+            if (period == 0) return false;
+            cycles[j] = (unsigned char) period;
+            rotation |= period > 1;
+        }
+        return step && rotation;
+    }
+
 public:
     // Enable only for a vocabulary that actually spells 0..9 as a consecutive run of ids.
     template<class Bytes>
@@ -70,6 +100,13 @@ public:
         return -1;
     }
 
+    // Supported sizes are the complete tiles, never a partial tile between two graph widths.
+    static int tile(int64_t room, int maximum) {
+        for (int width : {64, 32, 16})
+            if (maximum >= width && room >= width) return width;
+        return 0;
+    }
+
     // A caller may consult this object once per window. feedback() is for verified proposals only.
     void feedback(int kept_drafts, int offered) {
         if (offered > 0 && kept_drafts < offered) backoff_ = 4;
@@ -80,7 +117,7 @@ public:
     // Failed proposals may leave scratch dirty. No input after the anchor is consulted.
     bool propose(std::span<const int32_t> prefix, int32_t anchor, int32_t zero, std::span<int32_t> scratch) {
         if (backoff_ > 0) { --backoff_; return false; }
-        if (prefix.size() < kEvidence - 1 || scratch.empty() || scratch.size() > 31 ||
+        if (prefix.size() < kEvidence - 1 || scratch.empty() || scratch.size() > 63 ||
             zero < 0 || zero > std::numeric_limits<int32_t>::max() - 9) return false;
         auto at = [&](size_t i) { return i < prefix.size() ? prefix[i] : anchor; };
         auto decimal = [&](int32_t x) { return x >= zero && x <= zero + 9; };
@@ -112,6 +149,7 @@ public:
             ++numbers;
         }
         if (used < kEvidence || numbers < 3) return false;
+        std::array<unsigned char, kPeriod> cycles;
         for (int p = 2; p <= used / 3; ++p) {
             const int span = std::max(kEvidence, 3 * p);
             bool varying = false, valid = true, curve = false;
@@ -125,6 +163,8 @@ public:
                 }
                 varying |= c.number() && c.value != b.value;
             }
+            const bool rotating = !valid && columns(std::span(history).first((size_t) used), p, cycles);
+            if (rotating) { valid = varying = true; curve = false; }
             if (!valid || !varying) continue;
             size_t w = 0, skipped = 0;
             auto put = [&](int32_t id) {
@@ -136,7 +176,11 @@ public:
             for (int step = 0; valid && w < scratch.size(); ++step) {
                 const int idx = p - 1 - step % p;
                 const Field c = history[idx], b = history[idx + p];
-                if (!c.number()) { put(c.value); continue; }
+                if (!c.number()) {
+                    const int back = rotating ? cycles[idx] - 1 - (step / p) % cycles[idx] : 0;
+                    put(history[idx + back * p].value);
+                    continue;
+                }
                 const int64_t ahead = 1 + step / p;
                 int64_t next = c.value + ((int64_t) c.value - b.value) * ahead;
                 if (curve)

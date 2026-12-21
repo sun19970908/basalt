@@ -442,7 +442,8 @@ public:
         int n_dr = 0;
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
         basalt::spec::SeriesDraft series;
-        int series_rows = 0;   // pending proposal size including the anchor, cleared at the next accept
+        bool hybrid = false;   // the suffix changed an incomplete neural proposal
+        int copy_rows = 0;   // pending proposal size including the anchor, cleared at the next accept
         int32_t sbuf[basalt::spec::DraftPolicy::kMaxT] = {};
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE

@@ -1339,7 +1339,8 @@ public:
     void decode_state_begin() {
         draws_ = (uint64_t) reply_drawn();
         series_ = {};
-        series_ready_ = series_used_ = false;
+        ready_rows_ = 0;
+        series_used_ = false;
         n_draft_ = 0;
         hybrid_drafts_ = false;
         drafts_.assign((size_t) max_window(), 0);
@@ -1383,11 +1384,12 @@ public:
         series_used_ = false;
         if (!rt_.sfx || first_window || ppl != nullptr) return;
         const int most = (int) std::min<int64_t>(max_window(), most_rows());
-        if (series_ready_) {
-            series_ready_ = false;
-            if (most == (int) sbuf_.size() && most > rt_.session().max_window()) {
-                // The same path as a copy: every row is verified and the first mismatch ends the prefix.
-                T = most;
+        if (ready_rows_ > 0) {
+            const int rows = ready_rows_;
+            ready_rows_ = 0;
+            if (rows <= most && rows <= max_new - produced_n) {
+                // Series and splices are independent guesses. Never attach a neural draw.
+                T = rows;
                 series_used_ = from_sfx = true;
                 return;
             }
@@ -1398,9 +1400,9 @@ public:
         const int neural = rt_.session().max_window();
         // Only extend a copy when the neural draft was skipped. Recheck after the emitted rows
         // reached the index. Every proposed token still goes through the target verifier.
-        if (n_draft_ == 0 && proposed >= neural && proposed + 1 == max_window() &&
-            rt_.policy->skip_neural(proposed, sfx_match)) {
-            T = proposed + 1;
+        const int copy = basalt::spec::SeriesDraft::tile(std::min<int64_t>(proposed + 1, max_new - produced_n), most);
+        if (n_draft_ == 0 && copy > neural && rt_.policy->skip_neural(proposed, sfx_match)) {
+            T = copy;
             from_sfx = true;
             return;
         }
@@ -1417,7 +1419,7 @@ public:
     }
     void fill_drafts(int T, bool from_sfx) {
         for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf_[(size_t) i - 1] : drafts_[(size_t) i - 1];
-        own_drafts_ = !from_sfx;
+        own_drafts_ = !from_sfx && !hybrid_drafts_;
         grammar_mutated_ = false;
     }
     bool window_held() const { return false; }
@@ -1549,15 +1551,15 @@ public:
         const int neural = rt_.session().max_window();
         // Never use prompt tokens, discarded drafts or an earlier request as series evidence.
         // The commit already holds the verified input rows. The last emitted token is the next anchor.
-        const int width = max_window();
+        const int width = basalt::spec::SeriesDraft::tile(
+            std::min<int64_t>(max_new - produced_n - (a - e0 + 1), runtime_.o.max_context - p - a - 1), max_window());
         // No drawn draft distribution is attached to a lookup. A sampled request uses the
         // target's own draw at each position, exactly as it does for a verbatim copy.
         if (rt_.series_zero >= 0 && width > neural && a >= e0 &&
-            width == (int) sbuf_.size() && n >= 0 && (size_t) n <= consumed.size() &&
-            max_new - produced_n - (a - e0 + 1) >= width && p + a + 1 + width <= runtime_.o.max_context &&
+            width <= (int) sbuf_.size() && n >= 0 && (size_t) n <= consumed.size() &&
             series_.propose(std::span<const int32_t>(consumed).subspan((size_t) n), outv[(size_t) a],
                             rt_.series_zero, std::span<int32_t>(sbuf_).first((size_t) width - 1))) {
-            series_ready_ = true;
+            ready_rows_ = width;
             after_launch();
             return true;
         }
@@ -1580,6 +1582,11 @@ public:
             runtime_.err = r.message;
             return false;
         }
+        // A sampled proposal carries its own distribution. Deciding whether to replace it
+        // based on a random pick could bias that distribution. Splice deterministic drafts only.
+        if (rt_.sfx && width > neural && neural == 8 && width <= (int) sbuf_.size() &&
+            (!req_sp.draw_drafts || req_sp.greedy || req_temperature <= 0.0f))
+            ready_rows_ = rt_.sfx->splice(drafts_.data(), conf_.data(), n_draft_, width, sbuf_.data());
         // Hybrid drafter -> suffix continuation: when confident drafts re-enter verbatim prompt text after an edit,
         // extend the window up to neural - 1 using the suffix index.
         if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < neural - 1) {
@@ -1758,10 +1765,11 @@ private:
     std::vector<int32_t> history_;
     uint64_t draws_ = 0;
     bool own_drafts_ = false;
-    bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
+    bool hybrid_drafts_ = false;   // suffix extended the neural block, so its draw no longer applies
     std::vector<int32_t> drafts_, sbuf_;
     basalt::spec::SeriesDraft series_;
-    bool series_ready_ = false, series_used_ = false;
+    int ready_rows_ = 0;
+    bool series_used_ = false;
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;
     FILE* draft_log_ = nullptr;
@@ -1830,7 +1838,7 @@ basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions, basa
 bool SessionRuntime::swap_in(int b) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
-    const int64_t want = std::min<int64_t>(sl.p + std::max(s.max_window(), sl.series_rows), o.max_context);
+    const int64_t want = std::min<int64_t>(sl.p + std::max(s.max_window(), sl.copy_rows), o.max_context);
     // idle conversations leave VRAM for it first (pool_back), as for any running slot
     if (pool_back(b, want, true).status == basalt::model::Status::Refused) return false;
     basalt::model::Result r = s.restore_cells(sl.swap, sl.p);
@@ -1907,7 +1915,7 @@ bool SessionRuntime::next_batch_window() {
             pool_ready_[(size_t) b] = 0;
             continue;
         }
-        const int rows = std::max(sessions_[(size_t) b]->max_window(), sl.series_rows);
+        const int rows = std::max(sessions_[(size_t) b]->max_window(), sl.copy_rows);
         const int64_t want = std::min<int64_t>(sl.p + rows, o.max_context);
         basalt::model::Result r = pool_back(b, want, true);
         // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits

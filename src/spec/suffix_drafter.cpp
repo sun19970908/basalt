@@ -142,6 +142,14 @@ int SuffixDrafter::continued_match(const int32_t* extra, size_t extra_n, size_t&
     return len;
 }
 
+// A short period can end at the anchor. Only extrapolate after at least two full matching
+// periods and a long exact run. All extrapolated tokens remain target-verified drafts.
+static int finish_period(int32_t* out, int n, int limit, int match) {
+    if (limit <= 8 || n <= 0 || match < 6 * SuffixDrafter::LONG_ORDER || n > match / 2) return n;
+    for (int i = n; i < limit; ++i) out[i] = out[i - n];
+    return limit;
+}
+
 int SuffixDrafter::propose(int max_k, int32_t* out) {
     last_match_ = 0;
     const size_t n = hist_.size();
@@ -170,7 +178,7 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     int k = 0;
     // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
     for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
-    return k;
+    return finish_period(out, k, max_k, best_len);
 }
 
 const SuffixDrafter::Slot* SuffixDrafter::find_slot_ro(const std::vector<Slot>& table, uint64_t key) const {
@@ -202,14 +210,25 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
     }
     const Slot* slots[2] = {tot >= (size_t) LONG_ORDER ? find_slot_ro(long_, lkey) : nullptr,
                             find_slot_ro(table_, tri_key)};
+    // A pending block can displace a source from either bounded bucket. Replay just
+    // those two buckets, including the final anchor. A splice sees the same recent
+    // sources as a real append, without inserting rejected candidates in the index.
+    Slot pending[2];
+    if (extra_n != 0) {
+        for (int i = 0; i < 2; ++i) {
+            const size_t order = i == 0 ? LONG_ORDER : 3;
+            if (tot < order) continue;
+            if (slots[i]) pending[i] = *slots[i];
+            for (size_t p = std::max(base_n, order - 1); p <= cur; ++p) {
+                size_t j = 0;
+                while (j < order && at(p - j) == at(cur - j)) ++j;
+                if (j == order) push(pending + i, p);
+            }
+            slots[i] = pending + i;
+        }
+    }
     size_t best_end = 0;
     int best_len = continued_match(extra, extra_n, best_end);
-    for (size_t p = cur > 0 ? cur - 1 : 0; p >= base_n && p < cur; --p) {
-        int len = 0;
-        while (len < max_match_ && len <= (int) p && at(p - (size_t) len) == at(cur - (size_t) len)) ++len;
-        if (len > best_len) { best_len = len; best_end = p; }
-        if (p == 0) break;
-    }
     for (const Slot* s : slots) {
         if (s == nullptr) continue;
         for (int w = 0; w < s->n; ++w) {
@@ -224,7 +243,33 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
     if (match_out) *match_out = best_len;
     int k = 0;
     for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = at(q);
-    return k;
+    return finish_period(out, k, max_k, best_len);
+}
+
+int SuffixDrafter::splice(const int32_t* block, const float* confidence, int n, int room, int32_t* out) const {
+    if (n != 7 || room < 4 || confidence[0] > 1.0f) return 0;
+    double joint = 1.0;
+    for (int i = 1; i < n && i + 2 < room; ++i) {
+        joint *= confidence[i - 1];
+        if (joint < 0.72) break;
+        // Let a confident block stand. Try a symbol/name continuation just before a weak
+        // token, and a long copy at the end of a strong prefix after editing a line.
+        if (confidence[i] >= 0.65f && i < n - 1) continue;
+        int match = 0;
+        const int k = propose_after(block, (size_t) i, room - 1 - i, out + i, &match);
+        if (k < 2) continue;
+        int rows = 0;
+        if (match >= 3 * LONG_ORDER) {
+            for (int w : {64, 32, 16})
+                if (i + k + 1 >= w) { rows = w; break; }
+        }
+        if (!rows && match >= 6 && match > i + 2 && confidence[i] < 0.55f && out[i] != block[i])
+            rows = std::min(i + k + 1, match >= LONG_ORDER ? 8 : i + 3);
+        if (!rows) continue;
+        std::copy_n(block, i, out);
+        return rows;
+    }
+    return 0;
 }
 
 }  // namespace basalt::spec

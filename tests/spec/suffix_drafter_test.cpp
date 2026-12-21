@@ -12,6 +12,7 @@
 // No model runs; this measures the drafter on text, not on the model's own outputs.
 #include "basalt/spec/suffix_drafter.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -285,6 +286,67 @@ void unit_tests() {
         int32_t out[4] = {};
         check(d.propose(4, out) == 4 && out[0] == 13 && out[1] == 14 && d.last_match() == 3,
               "ctor clamps max_match_ to clamped min_match_");
+    }
+    {
+        SuffixDrafter d(3, 64, 4096);
+        const std::vector<int32_t> base{11, 12, 13, 14, 15, 16, 91};
+        d.append(base.data(), base.size());
+        std::vector<int32_t> extra;
+        for (int j = 0; j < SuffixDrafter::WAYS - 1; ++j)
+            extra.insert(extra.end(), {100 + j, 14, 15, 16});
+        extra.insert(extra.end(), base.begin(), base.end() - 1);
+        int32_t before[16] = {}, after[16] = {};
+        int match = 0;
+        const int k = d.propose_after(extra.data(), extra.size(), 15, before, &match);
+        d.append(extra.data(), extra.size());
+        check(k == d.propose(15, after) && match == 3 && match == d.last_match() && std::equal(before, before + k, after),
+              "pending repeats evict the same old trigram as an append");
+    }
+    for (int period : {1, 3, 8, 13, 23, 31, 32}) {
+        SuffixDrafter index(3, 64, 4096);
+        std::vector<int32_t> doc(211);
+        for (int i = 0; i < (int) doc.size(); ++i) doc[i] = 2000 + i % period;
+        int32_t out[64] = {};
+        index.append(doc.data(), 118);
+        for (int limit : {15, 31, 63}) {
+            out[limit] = -42;
+            int m = 0;
+            const int k = index.propose_after(doc.data() + 118, 10, limit, out, &m);
+            check(k == limit && m == 64 && out[limit] == -42 && std::equal(out, out + k, doc.data() + 128),
+                  "periodic continuation includes pending rows and respects the output bound");
+        }
+        index.append(doc.data() + 118, 10);
+        check(index.propose(63, out) == 63 && std::equal(out, out + 63, doc.data() + 128),
+              "an indexed periodic continuation matches a pending one");
+        index.append(812);
+        check(index.propose(63, out) == 0, "broken cycle has no continuation");
+    }
+    for (int lead = 1; lead <= 5; ++lead) {
+        for (int tail : {6, 30}) {
+            SuffixDrafter index(3, 64, 4096);
+            int32_t doc[100], block[7], out[64] = {};
+            float conf[7];
+            for (int i = 0; i < 100; ++i) doc[i] = 1000 + i;
+            index.append(doc, 100);
+            index.append(70);
+            index.append(doc, tail);
+            for (int j = 0; j < 7; ++j) {
+                block[j] = j < lead ? doc[tail + j] : 714;
+                conf[j] = j < lead ? 0.99f : 0.10f;
+            }
+            const auto saved = index.size();
+            for (int room : {8, 16, 32, 64}) {
+                out[room - 1] = -72;
+                const int t = index.splice(block, conf, 7, room, out);
+                check(t > lead + 1 && t <= room && (tail < 30 || t == room) && out[room - 1] == -72 &&
+                      std::equal(out, out + (t - 1), doc + tail), "extend the good prefix at a weak symbol");
+            }
+            check(index.size() == saved && block[lead] == 714, "splice leaves the real index and draft untouched");
+            conf[0] = 0.02f;
+            check(index.splice(block, conf, 7, 64, out) == 0, "no extension after a weak prefix");
+            conf[0] = 2.0f;
+            check(index.splice(block, conf, 7, 64, out) == 0, "no splicing of tree proposals");
+        }
     }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }

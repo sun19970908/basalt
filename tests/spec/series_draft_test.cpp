@@ -90,7 +90,7 @@ int run_series_draft_test() {
     check(!predict(engine, wrap, wrap.size(), out), "refuse a ten-digit projection");
     check(!engine.propose(seq, zero, -1, out), "unsupported vocabulary");
     check(!engine.propose(seq, zero, zero, {}), "empty window");
-    std::array<int32_t, 32> too_many{};
+    std::array<int32_t, 64> too_many{};
     check(!engine.propose(seq, zero, zero, too_many), "too many drafts");
 
     // Changing differences, including a turn, a partially emitted number, and multiple
@@ -112,7 +112,7 @@ int run_series_draft_test() {
             a.push_back(6070 + (i % 2));
         }
         SeriesDraft policy;
-        std::array<int32_t, 31> buf{};
+        std::array<int32_t, 63> buf{};
         for (size_t i = 1; i + buf.size() < a.size(); i += 1 + gen() % 11) {
             const size_t len = 1 + gen() % buf.size();
             const auto s = std::span(buf).first(len);
@@ -134,6 +134,35 @@ int run_series_draft_test() {
         check(!predict(engine, *t, t->size(), out), "reject a changing second difference or invalid next number");
     }
     std::printf("series: %zu quadratic continuations checked\n", checked);
+
+    for (int max : {8, 16, 32, 64}) {
+        for (int remain = 0; remain < 131; ++remain) {
+            int n = SeriesDraft::tile(remain, max);
+            check((n == 0 || n == 16 || n == 32 || n == 64) && n <= remain && n <= max &&
+                  (max < 16 || n == max || remain < std::max(16, n * 2)), "only complete supported tiles fit");
+        }
+    }
+    {
+        Tokens dates;
+        for (int n = 0; n < 90; ++n) {
+            dates.push_back(710);
+            append_number(dates, n + 1, 0);
+            dates.push_back(712);
+            dates.push_back(720 + n % 3);
+            dates.push_back(712);
+            dates.push_back(730 + n % 7);
+            dates.push_back(712);
+            append_number(dates, n * 5, 4);
+            dates.push_back(740);
+        }
+        // The first 17 rows do not contain even one complete 21-row combined period.
+        std::array<int32_t, 63> b{};
+        for (size_t cut = 17 * 13; cut + b.size() < dates.size(); ++cut) {
+            SeriesDraft column;
+            check(column.propose(std::span(dates).first(cut - 1), dates[cut - 1], zero, b) &&
+                  std::equal(b.begin(), b.end(), dates.begin() + cut), "two independent labels in a numbered table");
+        }
+    }
 
     std::mt19937 rnd(907);
     for (int j = 0; j < 5000; ++j) {
