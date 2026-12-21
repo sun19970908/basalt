@@ -2029,8 +2029,8 @@ add_executable(q80_proxy_parity tests/models/qwen4exp/kernels/q80_proxy_parity.c
 target_include_directories(q80_proxy_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(q80_proxy_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME q80_proxy_parity COMMAND q80_proxy_parity 100000 200)
-# Single-stream 32-row verification against the earlier kernels and CPU references.
-foreach(_copy_check gdn_copy_parity w8a8_copy_parity)
+# Single-stream 32- and 64-row verification against the earlier kernels and CPU references.
+foreach(_copy_check gdn_copy_parity w8a8_copy_parity linear_route_parity)
   add_executable(${_copy_check} tests/models/qwen4exp/kernels/${_copy_check}.cpp)
   target_include_directories(${_copy_check} PRIVATE ${_gpu_include_directories})
   target_link_libraries(${_copy_check} PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
