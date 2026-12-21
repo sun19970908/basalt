@@ -1,6 +1,6 @@
 // tests/models/qwen4exp/kernels/qsa_scores_parity.cpp - the decode indexer (block scores, then the cluster top-k): the scores bitwise against
 // the per-block reference kernel and within double-precision error of a CPU reference, at the real indexer geometry (tails
-// with and without cells, windows of 1..8 rows), for the single-sequence and the segment entry points; the selection
+// with and without cells, windows of 1..64 rows), for the single-sequence and the segment entry points; the selection
 // identical to the reference top-k on continuous, tied and equal scores; then a microbench line per kernel with the keys
 // warm in L2 and flushed from it.
 //   qsa_scores_parity [iters]
@@ -40,7 +40,7 @@ template <typename T> std::vector<T> down(const T* d, size_t n) {
 const k::QsaShapes S_ = k::qsa_real_shapes();
 const int IQ = (int) S_.idx_n_head, ID = (int) S_.idx_dim, R = (int) S_.idx_block;
 int g_fail = 0;
-const int64_t MAXB = 32769;   // 131,076 cells
+const int64_t MAXB = 65538;   // the 262,144-cell decode allocation with its two spare blocks
 
 double time_us(cudaStream_t st, int iters, char* flush, size_t flush_n, const std::function<void()>& call) {
     cudaEvent_t e0, e1;
@@ -71,14 +71,14 @@ int main(int argc, char** argv) {
     float *d_pooled = dalloc<float>(pooled.size()), *d_dead = dalloc<float>(dead.size());
     up(d_pooled, pooled);
     up(d_dead, dead);
-    float* d_q = dalloc<float>((size_t) 16 * IQ * ID);
-    int32_t* d_steps = dalloc<int32_t>(16 * k::kStepCount);
-    float *d_a = dalloc<float>((size_t) 16 * MAXB), *d_b = dalloc<float>((size_t) 16 * MAXB);
+    float* d_q = dalloc<float>((size_t) 64 * IQ * ID);
+    int32_t* d_steps = dalloc<int32_t>(64 * k::kStepCount);
+    float *d_a = dalloc<float>((size_t) 64 * MAXB), *d_b = dalloc<float>((size_t) 64 * MAXB);
     cudaStream_t st = nullptr;
     ck(cudaStreamCreate(&st), "stream");
 
     struct Case { const char* label; int nq; std::vector<int> nbid; std::vector<int> nkv; };
-    const std::vector<Case> cases = {
+    std::vector<Case> cases = {
         {"1 row, 12.5k blocks, tail", 1, {12500}, {50003}},
         {"3 rows, tail and none", 3, {12500, 12501, 12501}, {50003, 50004, 50006}},
         {"8 rows, mixed lengths", 8, {16000, 100, 31, 32, 33, 8000, 12500, 1}, {64001, 401, 126, 129, 134, 32002, 50000, 4}},
@@ -89,6 +89,16 @@ int main(int argc, char** argv) {
         {"7 rows at 131K and short", 7, {32766, 32766, 1000, 32767, 0, 32767, 32768}, {131064, 131065, 4001, 131068, 2, 131071, 131072}},
         {"8 rows at 131K", 8, {32761, 32762, 32763, 32764, 32765, 32766, 32767, 32768}, {131044, 131049, 131053, 131058, 131061, 131066, 131070, 131072}},
     };
+    // Exercise every tile (including a partial tile), long grid-stride loops and mixed tails.
+    for (int nq : {9, 16, 32, 63, 64}) {
+        Case c{"wide verifier", nq, {}, {}};
+        for (int i = 0; i < nq; ++i) {
+            const int kv = i % 9 == 0 ? 262144 - i : 2020 + i;
+            c.nkv.push_back(kv);
+            c.nbid.push_back(kv / R);
+        }
+        cases.push_back(c);
+    }
     for (const Case& c : cases) {
         std::vector<float> q((size_t) c.nq * IQ * ID);
         for (auto& x : q) x = nd(rng);
@@ -128,6 +138,48 @@ int main(int argc, char** argv) {
         g_fail += !ok;
         std::printf("%-30s decode vs reference: %s; vs CPU double: max |d| %.3g, max rel %.3g  %s\n", c.label,
                     same ? "bitwise" : "DIFFERS", max_abs, max_rel, ok ? "ok" : "FAIL");
+    }
+
+    // Skipping the scores is legal precisely when selection returns the identity. Poison the
+    // skipped rows and compare the consumed ids on both sides of the boundary in a single call.
+    {
+        constexpr int nq = 64;
+        const int cap = (int) k::qsa_selection_width(k::kTopkMaxCells, S_);
+        int32_t *ia = dalloc<int32_t>(nq * cap), *ib = dalloc<int32_t>(nq * cap);
+        for (int end : {2048, cap, cap + 1, 8192, 131072, 262144}) {
+            std::vector<int32_t> steps(nq * k::kStepCount);
+            for (int i = 0; i < nq; ++i) {
+                const int len = end - nq + 1 + i;
+                steps[i * k::kStepCount + k::kStepNKv] = len;
+                steps[i * k::kStepCount + k::kStepNBid] = len / R;
+                steps[i * k::kStepCount + k::kStepWidth] = std::min(len, cap);
+            }
+            up(d_steps, steps);
+            ck(cudaMemsetAsync(d_a, 0xff, nq * MAXB * sizeof(float), st), "poison");
+            auto decode = [&] { k::qsa_block_scores(d_pooled, ID, d_dead, d_q, d_steps, nq, MAXB, S_, d_a, st, -1, true); };
+            auto ref = [&] { k::qsa_block_scores(d_pooled, ID, d_dead, d_q, d_steps, nq, MAXB, S_, d_b, st, MAXB, false); };
+            decode();
+            ref();
+            k::qsa_block_topk(d_a, d_steps, nq, MAXB, cap, S_, ia, st);
+            k::qsa_block_topk(d_b, d_steps, nq, MAXB, cap, S_, ib, st);
+            ck(cudaStreamSynchronize(st), "selection");
+            const auto a = down(ia, nq * cap), b = down(ib, nq * cap);
+            bool ok = true;
+            for (int i = 0; i < nq; ++i) {
+                const int len = steps[i * k::kStepCount + k::kStepNKv];
+                for (int j = 0; j < std::min(len, cap); ++j) {
+                    const int o = i * cap + j;
+                    ok = ok && a[o] == b[o] && (len > cap || a[o] == j);
+                }
+            }
+            const double us = time_us(st, iters, nullptr, 0, decode);
+            const double old = time_us(st, iters, nullptr, 0, ref);
+            std::printf("64 queries ending at %d cells: ids %s, scores %.2f us (full grid %.2f us)\n",
+                        end, ok ? "ok" : "FAIL", us, old);
+            g_fail += !ok;
+        }
+        cudaFree(ia);
+        cudaFree(ib);
     }
 
     {   // the segment entry: rows on two slots with different keys and lengths, against the reference kernel per slot

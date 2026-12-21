@@ -1153,7 +1153,10 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
         std::exit(1);
     }
     // a block past a query's n_bid returns at once: the grid need only reach the batch's largest n_bid (C-1)
-    if (nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
+    // A captured verifier can have up to 64 queries on one sequence. Use the same four-query
+    // tiles at every width. Their grid-stride loop stops at the live tail even though the
+    // graph reserves the entire context. The prompt path still has its own active bound.
+    if (active_blocks <= 0 && (nq <= MQ || (skip_identity && nq <= 64))) {
         static std::atomic<int> grid_of[64];   // two CTAs per multiprocessor
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); dev = 0; }
