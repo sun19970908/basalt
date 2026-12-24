@@ -30,12 +30,15 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
         err = "prefill: the GDN LoRA staging is missing (the layout did not reserve it)";
         return false;
     }
+    using basalt::models::qwen4exp::Proj;
+    const int64_t l = v.layer();
     // qkv and z leave the product as BF16 rows (the int8 tensor cores' or, for native Q6_K blocks, the FP16
     // product's), or as FP32 rows the LoRAs are added to
     if (!lora_route) {
         if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_qkv.weight", wqkv, m.qkv}, {"attn_gate.weight", wg, m.z}},
                         err, i8::Epilogue::StoreBF16))
             return false;
+        adapt(l, {{Proj::Qkv, m.qkv, C}, {Proj::Z, m.z, ZV}}, m.mixed_h);
     } else {
         if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_qkv.weight", wqkv, (float*) m.qkv},
                                                                   {"attn_gate.weight", wg, (float*) m.z}},
@@ -43,6 +46,7 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
             return false;
         if (!lora(core::kLoopQkv, m.mixed, N, reinterpret_cast<float*>(m.qkv), C)) return false;
         if (!lora(core::kLoopZ, m.mixed, N, reinterpret_cast<float*>(m.z), ZV)) return false;
+        adapt(l, {{Proj::Qkv, m.qkv, C}, {Proj::Z, m.z, ZV}}, m.mixed_h, true);
     }
     if (wa->i8 == nullptr && wb->i8 == nullptr && wa->kind == core::WeightKind::Bf16InF32 &&
         wb->kind == core::WeightKind::Bf16InF32 && wa->data && wb->data) {
@@ -55,6 +59,7 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
         if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
     }
     if (!lora(core::kLoopA, m.mixed, N, m.ab, 2 * HV) || !lora(core::kLoopB, m.mixed, N, m.ab + HV, 2 * HV)) return false;
+    adapt(l, {{Proj::Alpha, m.ab, 2 * HV}, {Proj::Beta, m.ab + HV, 2 * HV}}, m.mixed_h, true);
     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs, (int) HV);
     const basalt::kernels::GdnGate act = g.gdn_gate_silu ? basalt::kernels::GdnGate::Silu : basalt::kernels::GdnGate::Sigmoid;
     const int64_t K = HV * g.ssm_state_size;
@@ -82,7 +87,7 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
         }
         gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
                             m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, (int8_t*) plane,
-                            i8::plane_scales(plane, T, K));
+                            i8::plane_scales(plane, T, K), adapted(l, Proj::Out) ? m.yn : nullptr);
         if (m.tp_sync != nullptr) basalt::kernels::gdn_row_amax_hook(nullptr);
         if (!defer_output(wo) && !dense_proj(m.gemm, false, v, nullptr, T, {{"ssm_out.weight", wo, out_rows()}}, err, out_epi()))
             return false;
@@ -99,10 +104,11 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
         if (!dense_proj(m.gemm, g.native_dense, v, g.native_dense ? m.yn : nullptr, T,
                         {{"ssm_out.weight", wo, reinterpret_cast<void*>(m.bo)}}, err, i8::Epilogue::Store))
             return false;
-    }
-    if (lora_route) {
         if (!lora(core::kLoopOut, m.yf, ZV, reinterpret_cast<float*>(m.bo), N)) return false;
+        adapt(l, {{Proj::Out, m.bo, N}}, m.yn, true);
         r_narrow(m.bo, T * N, m.cs);   // the FP32 span back to the BF16 rows the hyper-connection reads
+    } else {
+        adapt(l, {{Proj::Out, m.bo, N}}, m.yn);
     }
     return true;
 }

@@ -79,8 +79,9 @@ struct Prefill::Impl {
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
     float* gated = nullptr;
     float* nat = nullptr;   // a native GGUF projection's FP32 products (Gemm::native_bf16)
-    uint16_t* yn = nullptr;   // the GDN norm's rows for an out projection: BF16 from the BF16 recurrence, FP16 from the FP32 one
+uint16_t* yn = nullptr;   // the GDN norm's rows for an out projection: BF16 from the BF16 recurrence, FP16 from the FP32 one
     float* yf = nullptr;   // the GDN norm's FP32 rows (the LoRA route only): the out LoRA's input, as in the verify window
+    float* ad_z = nullptr;    // the adapter kernels' scratch; null without adapters
     uint16_t* bo = nullptr;   // BF16 rows: the attention half's and the MoE half's output, read by the hyper-connection write
     // the looped adapter (loop_hooks.hpp): the kept residuals, the entry/mixer scratch of loop_rows rows, the LoRA scratch
     float *R_anchor = nullptr, *R_mprev = nullptr, *lora_tmp = nullptr;
