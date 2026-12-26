@@ -751,6 +751,15 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     o.take<uint8_t>(act_plane_bytes(T, g.native_dense), ok);
     if (g.native_dense) f(native_floats());
+    if (core::loop_runs(ss.loop, ss.layer_lo, ss.layer_hi)) {
+        const basalt::model::loop::Config& lc = ss.loop->config();
+        const int rank = ss.loop->max_rank();
+        const int64_t loop_rows = (int64_t) std::min<size_t>(T, kLoopRows);
+        f(T * D); f(T * D);
+        f(basalt::kernels::loop_scratch_floats(loop_rows, HC, N, rank).total());
+        f(T * (size_t) rank);
+        if (sh_staging) o.take<uint8_t>(basalt::kernels::native_q8_1_bytes(
+                (int) N, (int) std::min<size_t>(T, (size_t) basalt::kernels::kSharedMultiRows)), ok);
         if (lc.cache_1x) {
             const auto im = basalt::kernels::loop_state_image_bytes(g, ss, lc, ss.layer_lo, ss.layer_hi, (int64_t) T);
             o.take<uint8_t>((size_t) (2 * (im.gdn + im.qsa)), ok);
