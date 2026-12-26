@@ -119,6 +119,7 @@ std::optional<MappedFile> MappedFile::open_ro(const std::string& path, std::stri
     void* p = mmap(nullptr, (size_t) map_len, PROT_READ, opt.shared ? MAP_SHARED : MAP_PRIVATE, fd, (off_t) map_off);
     close_fd(fd);   // the mapping holds the file; the descriptor is not needed
     if (p == MAP_FAILED) return fail("cannot map");
+    if (opt.random) (void) madvise(p, (size_t) map_len, MADV_RANDOM);
     MappedFile m;
     m.region_ = p;
     m.region_bytes_ = map_len;

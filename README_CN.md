@@ -194,6 +194,21 @@ pip install -r requirements.txt
   --kv int8 --max-running 4 --vision dynamic --gpu 0 --grammar on
 ```
 
+### 4. 可选：挂载 `AV125` 双点 125B 知识表插件（`Qwen4-35B-A3B × Agent-Venus-125BA6B`）
+
+本仓库已原生内置 **双点（`L1 + L14`）`AV125P02` 残差插件**（权重与下载脚本见 [`wzy2786/Qwen4-35B-A3B-AV125B-DualAdapter`](https://huggingface.co/wzy2786/Qwen4-35B-A3B-AV125B-DualAdapter)），仅占 **`198.9 MiB` 显存**即可将 `Agent-Venus-125BA6B` 的 95.43 GiB BF16 n-gram 知识表无损嫁接到冻结的 `Qwen4-35B-A3B` 上（中文百科 PPL `-20.46%`、英文实体召回 `+15.0pp`，128 分片 `mmap` 零额外内存占用，完整兼容 64-row CUDA Graph）。不设置 `BASALT_AV125_PLUGIN` 时默认关闭、零开销。
+
+```sh
+export BASALT_AV125_PLUGIN=/path/to/av125_dual_final_39m.av125
+export BASALT_AV125_SHARDS=/path/to/Agent-Venus-125B-PLE-BF16-shards
+export BASALT_AV125_SCALE_L1=1.00
+export BASALT_AV125_SCALE_L14=1.15
+
+./bin/basalt serve --config basalt_config_av125.json --vision dynamic
+```
+
+> 请使用 [`wzy2786/Qwen4-35B-A3B-AV125B-DualAdapter`](https://huggingface.co/wzy2786/Qwen4-35B-A3B-AV125B-DualAdapter) 中的 `download_av125_ple_shards.py` 按字节范围直接提取 95.43 GiB PLE 分片（无需下载整套 360 GB 原始权重）。
+
 ---
 
 ## 致谢与开源协议

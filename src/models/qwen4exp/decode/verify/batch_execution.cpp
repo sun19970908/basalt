@@ -11,6 +11,7 @@
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/kernels/av125_plugin.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/core/progress.hpp"
@@ -78,6 +79,8 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const bool do_ple = ss_->ple.ready() && ple_stage();
     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
+    uint32_t av_rows[kVerifyMaxT * PLE_N_HEADS];
+    const bool av_on = do_ple && av125::enabled();
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
     for (int t = 0; t < kQsaSegMaxRows + kVerifyMaxT; ++t) h_qseg_[t] = QsaSeg{-1, 0, 0, 0};   // unused until set
@@ -101,6 +104,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rope_pos;
             if (do_ple) {
                 ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
+                if (av_on) av125::hash_token(tokens[t], prev, av_rows + t * PLE_N_HEADS);
                 prev[0] = prev[1];
                 prev[1] = tokens[t];
             }
@@ -122,8 +126,15 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     ple_defer_n_ = 0;
     if (do_ple && ar_on() && lb_ == 0) {   // gathered once the graph is launched (run_slot_segs)
         ple_defer_keys_.assign(ple_rows, ple_rows + (size_t) R * PLE_N_HEADS);
+        if (av_on) {
+            av_defer_keys_.assign(av_rows, av_rows + (size_t) R * PLE_N_HEADS);
+            av125::prefetch_rows(av_rows, (size_t) R);
+        }
         ple_defer_n_ = (size_t) R;
-    } else if (do_ple && !ss_->ple.table->gather_batch(ple_rows, (size_t) R, h_ple_, err)) return false;
+    } else if (do_ple) {
+        if (!ss_->ple.table->gather_batch(ple_rows, (size_t) R, h_ple_, err)) return false;
+        if (av_on) av125::gather_verify(av_rows, R);
+    }
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
@@ -168,6 +179,11 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
             ar_handoff();   // the window runs on stale rows and is discarded with the error
             (void) cudaStreamSynchronize(cs_);
             return false;
+        }
+        if (av125::enabled() && av_defer_keys_.size() >= n * PLE_N_HEADS) {
+            av125::gather_verify(av_defer_keys_.data(), (int) n);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            basalt::platform::store_fence();
         }
     }
     if (ar_on()) ar_handoff();

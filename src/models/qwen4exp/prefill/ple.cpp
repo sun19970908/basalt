@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/ple.hpp"
+#include "basalt/models/qwen4exp/kernels/av125_plugin.hpp"
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
@@ -20,6 +21,7 @@ using namespace detail;
 
 bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
     const int64_t T = chunk_len(c0);
+    if (basalt::kernels::av125::enabled() && !basalt::kernels::av125::prefill_prepare(buf, T, e)) return false;
     auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
     // tokens [a, b): their rows' ids, then the rows.  A long chunk's share runs on several threads: the first chunk's
     // gather runs beside layer 0 alone, and one thread's random reads of the table outlast that layer several times
@@ -32,8 +34,11 @@ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
             pv[0] = pv[1];
             pv[1] = tok;
         }
-        return ss.ple.table->gather_rows(ids + a * basalt::kernels::PLE_N_HEADS, (size_t) (b - a),
-                                         m.ple_emb_host[buf] + a * N, pe);
+        if (!ss.ple.table->gather_rows(ids + a * basalt::kernels::PLE_N_HEADS, (size_t) (b - a),
+                                       m.ple_emb_host[buf] + a * N, pe)) return false;
+        if (basalt::kernels::av125::enabled())
+            basalt::kernels::av125::prefill_gather_slice(buf, tokens, prev0, c0, a, b);
+        return true;
     };
     constexpr int64_t kPerThread = 2048;
     const int nt = (int) std::clamp<int64_t>(T / kPerThread, 1, 8);
@@ -79,6 +84,7 @@ bool Prefill::Run::Chunk::ple_land(bool side) {
             return run.ple_gather(c1, b, run.ple_next_err);
         });
     }
+    if (basalt::kernels::av125::enabled()) basalt::kernels::av125::prefill_set_active_buf(ple_buf);
     if (side) ple_wait = m.ple_copied[ple_buf];
     ple_buf ^= 1;
     if (m.warm.pending && m.warm.run_pos0 == pos0) {
@@ -118,12 +124,22 @@ bool Prefill::Run::Chunk::ple_land(bool side) {
 }
 
 bool Prefill::Run::Chunk::ple_layer(int64_t l) {
-    if (l != 1 || !ple_on) return true;
-    // the PLE block works on the FP32 rows
-    r_widen(m.Rb, T * D, m.cs);
-    const bool ok = ple_rows();
-    r_narrow(m.Rb, T * D, m.cs);
-    return ok;
+    if (!ple_on) return true;
+    if (l == 1) {
+        // the PLE block works on the FP32 rows
+        r_widen(m.Rb, T * D, m.cs);
+        const bool ok = ple_rows();
+        r_narrow(m.Rb, T * D, m.cs);
+        return ok;
+    }
+    if (l == 14 && basalt::kernels::av125::has_l14()) {
+        r_widen(m.Rb, T * D, m.cs);
+        basalt::kernels::av125::apply_l14_residual_prefill(m.R, 0, (int) T, m.cs);
+        basalt::kernels::av125::prefill_mark_done(m.cs);
+        r_narrow(m.Rb, T * D, m.cs);
+        return true;
+    }
+    return true;
 }
 
 bool Prefill::Run::Chunk::ple_rows() {
@@ -156,6 +172,8 @@ bool Prefill::Run::Chunk::ple_rows() {
             m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
             try {
                 basalt::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gate, (int) nb, m.cs);
+                if (basalt::kernels::av125::enabled())
+                    basalt::kernels::av125::apply_l1_residual_prefill(m.R + s0 * D, s0, (int) nb, m.cs);
             } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
         }
         owner.stats_.ms_ple += ms_since(tp);
@@ -170,9 +188,12 @@ bool Prefill::Run::Chunk::ple_rows() {
                                            ss.ple.scratch, m.cs);
             } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
             basalt::kernels::ple_history_advance(ss.ple.hist, m.ple_norm, m.cs);
+            if (basalt::kernels::av125::enabled())
+                basalt::kernels::av125::apply_l1_residual_prefill(m.R + t * D, t, 1, m.cs);
         }
         owner.stats_.ms_ple += ms_since(tp);
     }
+    if (basalt::kernels::av125::enabled() && !basalt::kernels::av125::has_l14()) basalt::kernels::av125::prefill_mark_done(m.cs);
     return true;
 }
 

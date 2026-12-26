@@ -548,6 +548,7 @@ private:
         int64_t pos0 = 0;
         bool do_ple = false, ple_early = false, sampled = false, biased = false, early_sample = false, probe = false;
         std::vector<uint32_t> ple_rows;
+        std::vector<uint32_t> av_rows;
         int64_t k = 0;                      ///< the next ring to serve
         bool waiting = false;               ///< the wait for ring k has started
         uint32_t spins = 0;
@@ -628,6 +629,7 @@ private:
     /// A zero-doorbell batch window's PLE rows are gathered after its graph is launched (the graph reads them behind the hand-off's
     /// flag): stage_batch leaves their keys here and run_slot_segs gathers them before ar_handoff.
     std::vector<uint32_t> ple_defer_keys_;
+    std::vector<uint32_t> av_defer_keys_;
     size_t ple_defer_n_ = 0;
     basalt::kernels::SamplerParams sampling_ = [] {
         basalt::kernels::SamplerParams s;

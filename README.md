@@ -207,6 +207,21 @@ pip install -r requirements.txt
   --kv int8 --max-running 4 --vision dynamic --gpu 0 --grammar on
 ```
 
+### 4. Optional: Enable `AV125` Dual-Point 125B Knowledge Plugin (`Qwen4-35B-A3B × Agent-Venus-125BA6B`)
+
+This build natively supports the stateless **Dual-Point (`L1 + L14`) `AV125P02` residual adapter** ([`wzy2786/Qwen4-35B-A3B-AV125B-DualAdapter`](https://huggingface.co/wzy2786/Qwen4-35B-A3B-AV125B-DualAdapter)), grafting the 95.43 GiB BF16 n-gram PLE table of `inclusionAI/Agent-Venus-125BA6B` onto frozen `Qwen4-35B-A3B` in **`198.9 MiB` VRAM** (`-20.46%` zh_wiki PPL, `+15.0pp` English entity recall, zero extra RAM via `mmap`, full 64-row CUDA Graph compatibility). When `BASALT_AV125_PLUGIN` is unset, the plugin stays completely inactive (zero overhead).
+
+```sh
+export BASALT_AV125_PLUGIN=/path/to/av125_dual_final_39m.av125
+export BASALT_AV125_SHARDS=/path/to/Agent-Venus-125B-PLE-BF16-shards
+export BASALT_AV125_SCALE_L1=1.00
+export BASALT_AV125_SCALE_L14=1.15
+
+./bin/basalt serve --config basalt_config_av125.json --vision dynamic
+```
+
+> Use `download_av125_ple_shards.py` from [`wzy2786/Qwen4-35B-A3B-AV125B-DualAdapter`](https://huggingface.co/wzy2786/Qwen4-35B-A3B-AV125B-DualAdapter) to extract only the 95.43 GiB PLE shards (instead of the full 360 GB 125B checkpoint).
+
 ---
 
 ## Upstream Basalt Overview & Documentation
