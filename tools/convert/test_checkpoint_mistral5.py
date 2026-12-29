@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import json
+import multiprocessing
 import pathlib
 import shutil
 import struct
@@ -119,12 +120,50 @@ def make_release(root: pathlib.Path, rng: np.random.Generator) -> None:
 
 def convert(root: pathlib.Path, out: pathlib.Path, *extra: str):
     return subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(root), "--out", str(out), "--workers", "2",
-                           *extra], capture_output=True, text=True, check=False)
+                           *extra], capture_output=True, text=True, check=False, timeout=60)
 
 
 def verify(pack: pathlib.Path, root: pathlib.Path):
     return subprocess.run([sys.executable, str(HERE / "convert.py"), "--verify", str(pack), "--checkpoint", str(root), "--workers", "2"],
-                          capture_output=True, text=True, check=False)
+                          capture_output=True, text=True, check=False, timeout=60)
+
+
+class TestReleaseChecks(unittest.TestCase):
+    def test_a_record_shorter_than_its_shape_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "params.json").write_text(json.dumps(params()))
+            (root / "tekken.json").write_text("{}")
+            file = root / "consolidated-00001-of-00001.safetensors"
+            write_safetensors(file, {"a": ("BF16", np.zeros((2, 4), "<u2")), "b": ("BF16", np.zeros((2, 4), "<u2"))})
+            M.Checkpoint(root)
+            raw = file.read_bytes()
+            n = struct.unpack("<Q", raw[:8])[0]
+            head = json.loads(raw[8:8 + n])
+            head["a"]["shape"] = [2, 5]   # its last values would come from b
+            hb = json.dumps(head).encode()
+            file.write_bytes(struct.pack("<Q", len(hb)) + hb + raw[8 + n:])
+            with self.assertRaisesRegex(S.ConvertError, "a: 16 bytes for BF16"):
+                M.Checkpoint(root)
+
+    def test_a_wrong_shape_in_a_middle_expert_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "ckpt"
+            make_release(root, np.random.default_rng(8))
+            ck = M.Checkpoint(root)
+            g = M.Geometry(ck.params)
+            M.Experts(ck, g)
+            name = "layers.1.experts.1.w1.weight"
+            path, off, dtype, (rows, cols), size = ck.t[name]
+            ck.t[name] = (path, off, dtype, [rows // 2, cols], size // 2)
+            with self.assertRaisesRegex(S.ConvertError, name):
+                M.Experts(ck, g)
+
+    def test_at_most_one_mtp_layer_is_converted(self):
+        with self.assertRaisesRegex(S.ConvertError, "mtp.n_layers"):
+            M.Geometry(params() | {"mtp": {"n_layers": 2, "depth": 3}})
+        for mtp in (None, {"n_layers": 0, "depth": 3}):
+            self.assertFalse(M.Geometry(params() | {"mtp": mtp}).mtp)
 
 
 @needs_regex
@@ -234,6 +273,66 @@ class TestMistral5Pack(unittest.TestCase):
         make_release(other, np.random.default_rng(6))
         r = verify(self.out, other)
         self.assertNotEqual(r.returncode, 0)
+
+
+class Mxfp8ScaledValidation(unittest.TestCase):
+    def test_validation_error_drains_pending_results(self):
+        # Avoid forking a multithreaded test runner.
+        ctx = multiprocessing.get_context("spawn")
+        with self.assertRaisesRegex(S.ConvertError, "bad tensor"):
+            with M.drain_on_convert_error(ctx.Pool(1)) as pool:
+                pending = pool.apply_async(bytes, (65536,))
+                raise S.ConvertError("bad tensor")
+        self.assertEqual(pending.get(timeout=0), bytes(65536))
+
+    def test_rejects_zero_inf_negative_and_nan_scales(self):
+        x = np.ones((1, 128), dtype=np.float32)
+        for bad in (0.0, np.inf, -1.0, np.nan):
+            with self.subTest(scale=bad):
+                scales = np.full((1, 4), bad, dtype=np.float32)
+                with self.assertRaises(S.ConvertError):
+                    M.mxfp8_scaled(x, scales)
+
+    def test_rejects_non_finite_weights_with_explicit_scales(self):
+        scales = np.ones((1, 4), dtype=np.float32)
+        for bad in (np.nan, np.inf, -np.inf):
+            with self.subTest(weight=bad):
+                x = np.ones((1, 128), dtype=np.float32)
+                x[0, 7] = bad
+                with self.assertRaises(S.ConvertError):
+                    M.mxfp8_scaled(x, scales)
+
+    def test_build_reports_failing_early_mxfp8_tensor_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            root, out = base / "ckpt", base / "bad.basalt"
+            make_release(root, np.random.default_rng(7))
+            # Inject a NaN into an early release-scaled MXFP8 tensor (blk.1.attn_qkv, well before the end of plan.items).
+            target = "layers.1.attention.wq.weight"
+            patched = False
+            for sf in sorted(root.glob("consolidated-*.safetensors")):
+                raw = sf.read_bytes()
+                hlen = struct.unpack_from("<Q", raw, 0)[0]
+                hdr = json.loads(raw[8:8 + hlen])
+                if target not in hdr:
+                    continue
+                entry = hdr[target]
+                start, end = entry["data_offsets"]
+                body = bytearray(raw[8 + hlen:])
+                arr = np.frombuffer(bytes(body[start:end]), dtype=np.uint16).copy()
+                arr[0] = 0x7FC0  # BF16 quiet NaN
+                body[start:end] = arr.tobytes()
+                sf.write_bytes(raw[:8 + hlen] + bytes(body))
+                patched = True
+                break
+            self.assertTrue(patched, target)
+            r = convert(root, out)
+            self.assertNotEqual(r.returncode, 0)
+            msg = r.stderr + r.stdout
+            self.assertIn("blk.1.attn_qkv", msg)
+            self.assertIn("non-finite weight", msg)
+            self.assertFalse(out.exists())
+            self.assertEqual(list(base.glob("*.partial")), [])
 
 
 if __name__ == "__main__":

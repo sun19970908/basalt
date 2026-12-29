@@ -21,8 +21,10 @@ Needs numpy.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
+import math
 import multiprocessing
 import os
 import pathlib
@@ -36,7 +38,7 @@ import numpy as np
 import checkpoint as C
 import model_sections as S
 from checkpoint_experts import mxfp4_rows
-from fp8_fp4_codecs import _e4m3_f32_into
+from fp8_fp4_codecs import mxfp8_scaled
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -44,6 +46,7 @@ from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 
 ARCH = "mistral5"
 MXFP4, MXFP8 = 39, 46
+ITEM_BYTES = {"BF16": 2, "F32": 4, "U8": 1}
 TYPE_ID = {"F32": 0, "BF16": 30, "MXFP4": 39, "MXFP8": 46}
 EXPERTS_PER_JOB = 16
 ROWS_PER_JOB = 2048
@@ -62,42 +65,6 @@ def _pread(path: str, off: int, n: int) -> bytes:
 def bf16_to_f32(raw: bytes, shape) -> np.ndarray:
     u = np.frombuffer(raw, dtype="<u2").astype(np.uint32) << np.uint32(16)
     return u.view(np.float32).reshape(shape)
-
-
-def mxfp8_scaled(x: np.ndarray, scales: np.ndarray | None) -> bytes:
-    """[rows][K] values as MXFP8 (type 46). `scales` [rows][K/32] power-of-two FP32 scales (the release's), or None for
-    the smallest power of two that brings each 32 values' largest magnitude within E4M3's 448. Codes round to nearest
-    even, saturating at 448."""
-    rows, K = x.shape
-    if K % 128:
-        raise S.ConvertError(f"an MXFP8 matrix has a multiple of 128 columns, not {K}")
-    b = np.ascontiguousarray(x, dtype=np.float32).reshape(rows, K // 32, 32)
-    if scales is None:
-        amax = np.abs(b).max(axis=2)
-        au = amax.view(np.uint32)
-        exp = (au >> np.uint32(23)).astype(np.int32)
-        if (exp == 255).any():
-            raise S.ConvertError("non-finite weight")
-        mant = au & np.uint32(0x7FFFFF)
-        e = np.where(exp > 0, exp - 135 + (mant > np.uint32(0x600000)), -127)
-        e = np.clip(e, -127, 127)
-    else:
-        s = np.ascontiguousarray(scales, dtype=np.float32).reshape(rows, K // 32)
-        bits = s.view(np.uint32)
-        if ((bits & np.uint32(0x807FFFFF)) != 0).any():
-            raise S.ConvertError("an MXFP8 scale is not a positive power of two")
-        e = (bits >> np.uint32(23)).astype(np.int32) - 127
-    work = np.ldexp(b, -e[:, :, None]).astype(np.float32)
-    np.clip(work, -448.0, 448.0, out=work)
-    flat = work.reshape(-1)
-    codes = np.empty(flat.size, dtype=np.uint8)
-    step = min(flat.size, 1 << 16)
-    _e4m3_f32_into(flat, codes, np.empty(step, np.uint32), np.empty(step, np.uint32), np.empty(step, np.uint32),
-                   np.empty(step, np.bool_), keep_neg_zero=False)
-    out = np.empty((rows, K // 128, 132), dtype=np.uint8)
-    out[:, :, :4] = (e + 127).astype(np.uint8).reshape(rows, K // 128, 4)
-    out[:, :, 4:] = codes.reshape(rows, K // 128, 128)
-    return out.tobytes()
 
 
 class Checkpoint:
@@ -120,6 +87,9 @@ class Checkpoint:
                     continue
                 a, b = v["data_offsets"]
                 self.t[k] = (str(p), base + a, v["dtype"], list(v["shape"]), b - a)
+                size = ITEM_BYTES.get(v["dtype"])
+                if size and math.prod(v["shape"]) * size != b - a:   # a read by rows would run into the next tensor
+                    raise S.ConvertError(f"{k}: {b - a} bytes for {v['dtype']} {v['shape']}")
 
     def need(self, name: str, dtype, shape=None):
         if name not in self.t:
@@ -205,6 +175,11 @@ class Geometry:
         self.idx_dim = int(dsa["head_dim"])
         self.vocab = int(prm["vocab_size"])
         self.mtp = prm.get("mtp") or {}
+        layers = int(self.mtp.get("n_layers") or 0)
+        if layers > 1:   # one block is converted
+            raise S.ConvertError(f"params.json: mtp.n_layers is {layers}, expected at most 1")
+        if layers == 0:
+            self.mtp = {}
 
 
 def _f32(ck, name):
@@ -371,6 +346,18 @@ class Plan:
                        r0, min(r, r0 + ROWS_PER_JOB), cols)
 
 
+@contextlib.contextmanager
+def drain_on_convert_error(pool):
+    with pool:
+        try:
+            yield pool
+        except S.ConvertError:
+            # A bad chunk can precede other results. Terminating a writer mid-send can lock the result queue.
+            pool.close()
+            pool.join()
+            raise
+
+
 def _job(args):
     kind = args[0]
     if kind == "experts":
@@ -410,7 +397,7 @@ class Experts:
         self.layers = []
         off = 0
         for li, p in enumerate(self.prefixes):
-            for e in (0, g.n_expert - 1):
+            for e in range(g.n_expert):
                 for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
                     ck.need(f"{p}experts.{e}.{role}.weight", "U8", [rows, cols // 2])
                     ck.need(f"{p}experts.{e}.{role}.weight_scale", "U8", [rows, cols // 32])
@@ -594,7 +581,7 @@ def build(a, Job, fingerprint, die) -> None:
     job = Job(w)
     ok = False
     try:
-        with tempfile.TemporaryDirectory() as tmp, multiprocessing.Pool(a.workers) as pool:
+        with tempfile.TemporaryDirectory() as tmp, drain_on_convert_error(multiprocessing.Pool(a.workers)) as pool:
             tokenizer.extract_metadata(kv, pathlib.Path(tmp))
             print("writing sections:", flush=True)
             for p in sorted(q for q in (pathlib.Path(tmp) / "tokenizer").iterdir() if q.is_file()):
@@ -612,10 +599,10 @@ def build(a, Job, fingerprint, die) -> None:
             for name_, type_name, shape, fn, how in plan.items:
                 nbytes = Plan.type_bytes(type_name, shape)
                 if isinstance(fn, tuple):
-                    def mx_chunks(spec=fn):
+                    def mx_chunks(spec=fn, tname=name_):
                         for blob in S.bounded_imap(pool, _job, plan.mx_jobs(spec), 8):
                             if isinstance(blob, str):
-                                raise S.ConvertError(f"{name_}: {blob}")
+                                raise S.ConvertError(f"{tname}: {blob}")
                             yield blob
                     parts.append(Stream(nbytes, mx_chunks()))
                 else:

@@ -45,18 +45,34 @@ inline size_t rope_lo_floats(int hd) { return (size_t) 256 * hd; }
 inline size_t rope_hi_floats(int hd, int64_t positions) { return (size_t) ((positions + 255) / 256) * hd; }
 
 /// The cache format. F16: fp16 values. F8: E4M3 values, unit scale (saturating). I8: signed 8-bit codes with an fp16
-/// scale per 64 channels (the group's largest |value| / 127, the codes rounded to nearest even against it).
-enum class KvType : int { F16 = 0, F8 = 1, I8 = 2 };
+/// scale per 64 channels (the group's largest |value| / 127, the codes rounded to nearest even against it). N4: NVFP4 as
+/// Meta publishes the KV cache: E2M1 codes, an E4M3 scale per 16 channels (the group's largest |value| / 6 rounded to
+/// E4M3), no tensor scale; used by the global layers only (layer_kv), the window layers' rings stay fp16.
+enum class KvType : int { F16 = 0, F8 = 1, I8 = 2, N4 = 3 };
 /// --kv's word for the format.
-constexpr const char* kv_name(KvType t) { return t == KvType::F8 ? "fp8" : t == KvType::I8 ? "int8" : "fp16"; }
+constexpr const char* kv_name(KvType t) {
+    return t == KvType::F8 ? "fp8" : t == KvType::I8 ? "int8" : t == KvType::N4 ? "nvfp4" : "fp16";
+}
+/// The format a layer's cells take under --kv `t`: N4 is a hybrid (the sliding-window layers keep fp16), the others apply to
+/// every layer.
+constexpr KvType layer_kv(KvType t, bool window) { return t == KvType::N4 && window ? KvType::F16 : t; }
 /// Bytes of one code (I8, F8) or value (F16).
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
 constexpr int kv_elem_bytes(KvType t) { return t == KvType::F16 ? 2 : 1; }
 constexpr int kKvGroup = 64;   ///< I8: channels a scale
+constexpr int kKvGroup4 = 16;  ///< N4: channels an E4M3 scale
 /// Bytes of a cell (one position's keys, or values, of n_kv heads of hd): the codes [n_kv][hd], then for I8 the scales
-/// [n_kv][hd / kKvGroup] (fp16), padded to 16 bytes.
+/// [n_kv][hd / kKvGroup] (fp16), padded to 16 bytes. N4: the packed codes [n_kv][hd / 2] (channel 2i in byte i's low
+/// nibble), then the scales [n_kv][hd / 16] (E4M3 bytes), padded to 16 bytes.
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
 constexpr int64_t kv_cell_bytes(KvType t, int n_kv, int hd) {
-    return t == KvType::I8 ? ((int64_t) n_kv * hd + (int64_t) n_kv * (hd / kKvGroup) * 2 + 15) / 16 * 16
-                           : (int64_t) n_kv * hd * kv_elem_bytes(t);
+    return t == KvType::I8   ? ((int64_t) n_kv * hd + (int64_t) n_kv * (hd / kKvGroup) * 2 + 15) / 16 * 16
+           : t == KvType::N4 ? ((int64_t) n_kv * (hd / 2 + hd / kKvGroup4) + 15) / 16 * 16
+                             : (int64_t) n_kv * hd * kv_elem_bytes(t);
 }
 
 /// One conversation's caches of a layer: [cap][n_kv][hd] each, position p in cell p % cap (a window layer's ring; a global
@@ -137,6 +153,12 @@ struct Attn {
     float* scratch = nullptr;            ///< attn_scratch_floats
     void* act = nullptr;                 ///< the gated output as the next product's bf16 rows (window_gemm.hpp)
     const int32_t* tree = nullptr;       ///< the rows' key tables [rows][kTreeSlots] (kTreeSlots), or null
+    const uint16_t* stq_suh = nullptr;   ///< optional fused STQ attn_o input Hadamard+scale (head_dim == 128)
+    uint16_t* stq_hi = nullptr;          ///< StqDecodeScratch::act_hi (tile-major, stride stq_T rows)
+    float* stq_inv = nullptr;            ///< StqDecodeScratch::act_inv (stride stq_T rows)
+    int stq_r0 = 0;                      ///< first row index inside stq_T (for attn_rows chunking)
+    int stq_T = 0;                       ///< total rows T of the enclosing decode window
+    bool first_group = false;            ///< split attention: just KV head zero, keeping the full row strides
 };
 /// A tree window's kept path into place: in every layer's caches (`n` layers, k and v), the cell of position w0 + path[k]
 /// copied to the cell of w0 + k for k = 1 .. len - 1 in order (path[k] >= k and rising, so no source is overwritten
@@ -145,14 +167,41 @@ constexpr int kTreeLayers = 64;
 struct TreeCompact {
     SegKv c[kTreeLayers];
     int n = 0;
-    int64_t cell_bytes = 0;   ///< kv_cell_bytes
+    int32_t cell_bytes[kTreeLayers] = {};   ///< each layer's kv_cell_bytes
     int64_t w0 = 0;
     int32_t path[64];
     int len = 0;
 };
 void tree_compact(const TreeCompact& t, void* stream);
+/// Stages contiguous global KV cells from host NUMA VMM into device VRAM staging buffers before `attn_decode` or
+/// `attn_prompt`, reading `[first, last]` on-device from `pos` (or `tree[0] + rows - 1`) when `pos` / `tree` are set,
+/// or `[0..max_cells-1]` when both are null.
+enum class StageHostMode : int { Full = 0, Prefix = 1, Tail = 2 };
+struct StageHostKv {
+    const void* k_src = nullptr;
+    const void* v_src = nullptr;
+    void* k_dst = nullptr;
+    void* v_dst = nullptr;
+    int64_t cell_bytes = 0;   ///< multiple of 16
+    const int32_t* pos = nullptr;
+    int rows = 0;
+    const int32_t* tree = nullptr;
+    int64_t max_cells = 0;
+    StageHostMode mode = StageHostMode::Full;
+    int sm_blocks = 0;        ///< 0 = default grid width
+    int64_t from_cell = -1;   ///< Tail: explicit starting cell when >= 0
+};
+void stage_host_kv(const StageHostKv& s, void* stream);
 size_t attn_scratch_floats(int rows, int n_head, int hd);
 void attn_decode(const Attn& a, int rows, void* stream);
+// A two-card split: pass the second of two INT8 KV heads (128 codes and 2 scales), its queries and gates.
+constexpr int kPeerHeads = 16, kPeerWidth = kPeerHeads * kHeadDim;
+constexpr int kPeerCellWords = 2 * (kHeadDim / 4 + 1);  ///< K and V together
+constexpr int kPeerPacketWords = 2 * kPeerWidth + (kPeerCellWords + 31) / 32 * 32;
+void seed_peer_heads(bool send, SegKv pool, int64_t first, int rows, unsigned* packet, void* stream);
+void hand_off_heads(const Attn& a, int rows, unsigned* packet, void* stream);
+void take_heads(SegKv pool, int rows, const int32_t* pos, float* q, float* gate, unsigned* packet, void* stream);
+
 
 /// The prompt attention: `rows` consecutive positions pos0.. of one conversation, each over the keys attn_decode gives it,
 /// read from the cache (the rows' own keys written by attn_prep first: a window layer's ring holds the window and the
@@ -168,6 +217,13 @@ struct AttnPrompt {
     KvType kv_type = KvType::F16;
     SegKv kv;
     float* out = nullptr;                ///< [rows][n_head][hd]
+    void* stage_k = nullptr;
+    void* stage_v = nullptr;
+    size_t stage_bytes = 0;             ///< capacity of each stream-local staging plane
+    void* stage_state = nullptr;        ///< global KV across stages, four (max, sum) float pairs per row and head
+    size_t stage_state_bytes = 0;
+    bool host_vmm = false;              ///< global KV backed in host NUMA VMM (gates raw staging)
+    bool prefetched = false;            ///< the host prefix and tail are together in a packed device cache
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 
@@ -178,6 +234,10 @@ void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 /// `norm` false: the rows as the table holds them, without the norm (the drafter's anchor and mask rows).
 void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps,
                 float* out, void* stream, bool norm = true);
+/// embed_rows over an MXFP8 table [n_rows][width] (132 bytes per 128 values, width a multiple of 128): the E4M3 code
+/// times the UE8M0 scale of its 32 values.
+void embed_rows_mx8(const uint8_t* table, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream,
+                    bool norm = true);
 /// x[r] += rms(y[r]) * w (the post-sublayer norm and the residual).
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream);
 /// add_norm, then rms(x[r]) * w_next (eps_next) as bf16 rows of window_gemm.hpp into `act`: the bits of add_norm followed
