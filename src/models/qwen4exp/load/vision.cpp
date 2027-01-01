@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
+#include "basalt/models/qwen4exp/kernels/av125_plugin.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
 
@@ -163,6 +164,11 @@ int vision(Context& context) {
         }
         ss.ple.emb_dev = ple_emb_dev;
         ss.ple.scratch = ple_scratch;
+        std::string av_err;
+        if (!basalt::kernels::av125::init_from_env(av_err)) {
+            basalt::log::error("basalt generate", "AV125 plugin init failed: %s", av_err.c_str());
+            return 1;
+        }
         if (context.tp != nullptr && context.tp->active) {
             auto& tp = *context.tp;
             const basalt::core::OnDevice on1(tp.dev);

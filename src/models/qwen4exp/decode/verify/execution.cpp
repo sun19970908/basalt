@@ -15,6 +15,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/kernels/av125_plugin.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/core/progress.hpp"
@@ -282,14 +283,25 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     }
     fl_.ple_rows.resize((size_t) kVerifyMaxT * PLE_N_HEADS);
     uint32_t* const ple_rows = fl_.ple_rows.data();
-    if (do_ple) {
+    const bool av_on = ple_on && av125::enabled();
+    uint32_t* av_rows = nullptr;
+    if (av_on) {
+        fl_.av_rows.resize((size_t) kVerifyMaxT * PLE_N_HEADS);
+        av_rows = fl_.av_rows.data();
+    }
+    if (do_ple || av_on) {
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
         for (int t = 0; t < T; ++t) {
-            ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
+            if (do_ple) ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
+            if (av_on) av125::hash_token(tokens[t], prev, av_rows + t * PLE_N_HEADS);
             prev[0] = prev[1];
             prev[1] = tokens[t];
         }
-        ss.ple.table->prefetch_batch(ple_rows, (size_t) T);
+        if (do_ple) ss.ple.table->prefetch_batch(ple_rows, (size_t) T);
+        if (av_on) {
+            if (!do_ple) av125::gather_verify(av_rows, T);
+            else av125::prefetch_rows(av_rows, (size_t) T);
+        }
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     gm.mark(12);
@@ -369,6 +381,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 std::memcpy(tp_peer_->h_ple_, h_ple_, (size_t) T * (size_t) g.n_embd * sizeof(float));
             ms_host += ms_since(tp);
         }
+        if (av_on && do_ple) {
+            av125::gather_verify(av_rows, T);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            basalt::platform::store_fence();
+        }
         ar_handoff();
         if (tp_peer_ != nullptr) tp_peer_->ar_handoff();
     }
@@ -414,12 +431,17 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 }
                 ms_host += ms_since(tp);
             }
+            if (av_on && do_ple) {
+                av125::gather_verify(av_rows, T);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                basalt::platform::store_fence();
+            }
             ar_handoff();
             if (on_taps) on_taps();
         }
     } else {
     // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
-    const bool ple_early = (ple_side_[ar_off_ ? 1 : 0][T] || lb_ == 1) && do_ple;
+    const bool ple_early = (ple_side_[ar_off_ ? 1 : 0][T] || lb_ == 1) && do_ple && !av125::enabled();
     if (ple_early) {
         ple_async_start(ss.ple.table, ple_rows, (size_t) T);
     }
@@ -523,6 +545,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
                 (void) peer_released();
                 return -1;
             }
+            if (av125::enabled() && !fl_.av_rows.empty()) av125::gather_verify(fl_.av_rows.data(), T);
             std::atomic_thread_fence(std::memory_order_seq_cst);
             basalt::platform::store_fence();
             ms_host += ms_since(tp);

@@ -16,6 +16,7 @@
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/kernels/av125_plugin.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/core/progress.hpp"
@@ -96,8 +97,11 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
     const int64_t CB = 2 + max_t_;
-    const bool do_ple = ss_->ple.ready() && ple_stage() && tp_rank_ != 1;
+    const bool ple_on = ss_->ple.ready() && ple_stage();
+    const bool do_ple = ple_on && tp_rank_ != 1;
+    const bool av_on = ple_on && av125::enabled();
     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
+    uint32_t av_rows[kVerifyMaxT * PLE_N_HEADS];
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
     for (int t = 0; t < kQsaSegMaxRows + kVerifyMaxT; ++t) h_qseg_[t] = QsaSeg{-1, 0, 0, 0};   // unused until set
@@ -120,8 +124,9 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = rope_pos;
             for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rope_pos;
             for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rope_pos;
-            if (do_ple) {
-                ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
+            if (do_ple || av_on) {
+                if (do_ple) ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
+                if (av_on) av125::hash_token(tokens[t], prev, av_rows + t * PLE_N_HEADS);
                 prev[0] = prev[1];
                 prev[1] = tokens[t];
             }
@@ -156,11 +161,21 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     }
     for (int sg = S; sg < segf_cap_; ++sg) { h_segf_[sg] = SegRow{}; h_segf_[sg].j = 1; }   // no segment: its blocks exit
     ple_defer_n_ = 0;
+    av_defer_keys_.clear();
     if (do_ple && Rb > R) std::fill(h_ple_ + (size_t) R * (size_t) g.n_embd, h_ple_ + (size_t) Rb * (size_t) g.n_embd, 0.0f);
     if (do_ple && ar_on() && lb_ == 0) {   // gathered once the graph is launched (run_slot_segs)
         ple_defer_keys_.assign(ple_rows, ple_rows + (size_t) R * PLE_N_HEADS);
+        if (av_on) {
+            av_defer_keys_.assign(av_rows, av_rows + (size_t) R * PLE_N_HEADS);
+            av125::prefetch_rows(av_rows, (size_t) R);
+        }
         ple_defer_n_ = (size_t) R;
-    } else if (do_ple && !ss_->ple.table->gather_batch(ple_rows, (size_t) R, h_ple_, err)) return false;
+    } else if (do_ple) {
+        if (!ss_->ple.table->gather_batch(ple_rows, (size_t) R, h_ple_, err)) return false;
+        if (av_on) av125::gather_verify(av_rows, R);
+    } else if (av_on) {
+        av125::gather_verify(av_rows, R);
+    }
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
@@ -230,6 +245,11 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
                 return false;
             }
             std::memcpy(tp_peer_->h_ple_, h_ple_, (size_t) last_cap_ * (size_t) g.n_embd * sizeof(float));
+            if (av125::enabled() && av_defer_keys_.size() >= n * PLE_N_HEADS) {
+                av125::gather_verify(av_defer_keys_.data(), (int) n);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                basalt::platform::store_fence();
+            }
         }
         ar_handoff();
         tp_peer_->ar_handoff();
@@ -306,6 +326,11 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
             ar_handoff();   // the window runs on stale rows and is discarded with the error
             (void) cudaStreamSynchronize(cs_);
             return false;
+        }
+        if (av125::enabled() && av_defer_keys_.size() >= n * PLE_N_HEADS) {
+            av125::gather_verify(av_defer_keys_.data(), (int) n);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            basalt::platform::store_fence();
         }
     }
     if (ar_on()) ar_handoff();

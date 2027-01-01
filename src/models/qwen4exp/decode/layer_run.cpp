@@ -31,6 +31,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gdn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/models/qwen4exp/kernels/av125_plugin.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <exception>
@@ -448,10 +449,19 @@ bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t 
         // is a STRIDED copy of NG_HIST-1 elements per channel and an append is a strided copy of one - not a flat
         // memmove, which would be the natural reading and would scramble the channels.
         basalt::kernels::ple_history_advance(ple->hist, po.normalized, stream);
+        if (basalt::kernels::av125::enabled()) basalt::kernels::av125::apply_l1_residual_single(bb.R, stream);
         if (cudaPeekAtLastError() != cudaSuccess) {
             err = "block_layer_pre: the PLE history shift failed";
             return false;
         }
+    }
+    if (ple != nullptr && ple->ready() && layer == 14 && (half == 0 || half == 1) && basalt::kernels::av125::has_l14()) {
+        if (pending_ffn) {
+            const basalt::kernels::GrShapes gs0{g.n_embd, g.hc, g.hc_lr};
+            gr_write(bb.R, bb.block_out, bb.inject2, gs0, bb.R, stream);
+            pending_ffn = false;
+        }
+        basalt::kernels::av125::apply_l14_residual_single(bb.R, stream);
     }
     const bool qsa = is_qsa_layer(g, layer);    const LayerView v(tables, layer);    const basalt::kernels::GrShapes gs{g.n_embd, g.hc, g.hc_lr};
 // ---- the two halves' GR tensors.  Both halves have the same four names with a different prefix, and the
@@ -520,6 +530,7 @@ bool ple_issue_token(const PleRun& p, std::string& err) {
     if (!p.ready()) { err = "ple_issue_token: the PLE run is not ready"; return false; }
     uint32_t rows[basalt::kernels::PLE_N_HEADS];
     basalt::kernels::ngram_rows(p.token, p.prev, 1, p.consts, rows);
+    if (basalt::kernels::av125::enabled()) basalt::kernels::av125::issue_single_token(p.token[0], p.prev);
     if (!p.table->issue(rows)) { err = "ple_issue_token: the previous token's rows were never collected"; return false; }
     return true;
 }
@@ -532,6 +543,7 @@ bool ple_finish_token(const PleRun& p, void* stream, std::string& err) {
         err = "ple_finish_token: the row upload failed";
         return false;
     }
+    if (basalt::kernels::av125::enabled() && !basalt::kernels::av125::finish_single_token(stream, err)) return false;
     return true;
 }
 

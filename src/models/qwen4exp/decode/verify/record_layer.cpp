@@ -28,6 +28,7 @@
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ple.hpp"
+#include "basalt/models/qwen4exp/kernels/av125_plugin.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
@@ -70,7 +71,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
     // already applied it)
     bool pending = l > 0 && !steered(l - 1);
-    if (comb_def && !(dec_hc && pending && !(l == 1 && ple_on))) flush_comb();
+    const bool av14_here = (l == 14 && ple_on && av125::has_l14());
+    if (comb_def && !(dec_hc && pending && !(l == 1 && ple_on) && !av14_here)) flush_comb();
     const bool had_pf = pf_open;
     if (pf_open) {
         cudaStreamWaitEvent(cs, v_.qev_[3], 0);   // L-1.5 prefetch finished before PLE, GDN(L-1) mid_chain & hc read
@@ -120,11 +122,19 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         pa.hist_snap = v_.hist_snap_; pa.scratch = v_.ple_win_; pa.T = n;
         try {
             native_ple_window(pa, ss.ple.w, cs);
+            if (av125::enabled()) av125::copy_verify_and_apply(Rt(0), n, cs);
         } catch (const std::exception& e) {
             err = std::string("verify PLE window: ") + e.what();
             return false;
         }
         pending = false;
+    }
+    if (av14_here) {
+        if (pending) {
+            for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
+            pending = false;
+        }
+        av125::apply_l14_verify(Rt(0), n, cs);
     }
     auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
         std::vector<FusedGrArgs> fa((size_t) std::max(T, 1));   // a window may be wider than one read's tile
@@ -218,7 +228,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         // the read's first kernel follows a combine, copy or wait: a plain launch, except after the device-planned
         // tail's combine kernel (PDL2) or the tensor-core experts' last kernel (down, or the window's combine)
         const bool after_tiles = l > v_.lb_ && !dm && v_.ar_on() && v_.tile_layer(l - 1) && !steered(l - 1);
-        const bool after_kernel = pdl && (dm || after_tiles) && dec_hc && l > v_.lb_ && !(l == 1 && ple_on) && !had_pf;
+        const bool after_kernel = pdl && (dm || after_tiles) && dec_hc && l > v_.lb_ && !(l == 1 && ple_on) && !had_pf && !av14_here;
         PdlScope ps(pdl, !after_kernel);
         if (dec_hc) {
             HcFusedArgs h = hc_args(0, pending, v_.inj2_, v_.inj_);
